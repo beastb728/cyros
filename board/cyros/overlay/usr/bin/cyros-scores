@@ -1,6 +1,12 @@
 #!/bin/sh
+#
+# cyros-scores: benchmark history.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
 echo "===== CyrOS Benchmark History ====="
-
-cat /tmp/cyros_benchmark.log
-
+if [ -s "$CYROS_LIB/benchmark.log" ]; then
+    cat "$CYROS_LIB/benchmark.log"
+else
+    echo "No benchmarks yet. Run cyros-benchmark."
+fi

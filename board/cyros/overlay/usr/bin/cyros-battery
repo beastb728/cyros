@@ -1,0 +1,31 @@
+#!/bin/sh
+#
+# cyros-battery: show battery charge and state from /sys/class/power_supply.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+set -- $(cyros_battery)
+CAPACITY=$1
+STATUS=$2
+
+echo "===== CyrOS Battery ====="
+
+if [ "$CAPACITY" = "none" ]; then
+    echo "No battery found (running on mains power)"
+    exit 0
+fi
+
+DIR=$(cyros_battery_dir)
+echo "Battery  : $(basename "$DIR")"
+echo "Charge   : ${CAPACITY}%"
+echo "Status   : $STATUS"
+
+POWER=$(cyros_read "$DIR/power_now" "")
+if [ -n "$POWER" ] && [ "$POWER" -gt 0 ]; then
+    echo "Draw     : $((POWER / 1000)) mW"
+    ENERGY=$(cyros_read "$DIR/energy_now" "")
+    if [ "$STATUS" = "Discharging" ] && [ -n "$ENERGY" ]; then
+        MINUTES=$((ENERGY * 60 / POWER))
+        echo "Remaining: $((MINUTES / 60))h $((MINUTES % 60))m"
+    fi
+fi

@@ -1,21 +1,39 @@
 #!/bin/sh
+#
+# cyros-menu: numbered front end for the CyrOS tools.
 
-echo "===== CyrOS ====="
-echo "1. System Info"
-echo "2. Health"
-echo "3. Benchmark"
-echo "4. Benchmark History"
-echo "5. Current Profile"
-echo "6. System Status"
+while true
+do
+    echo
+    echo "===== CyrOS ====="
+    echo "1. System Info"
+    echo "2. Health"
+    echo "3. System Status"
+    echo "4. Battery"
+    echo "5. Workload"
+    echo "6. Benchmark"
+    echo "7. Benchmark History"
+    echo "8. Current Profile"
+    echo "9. Set Profile"
+    echo "0. Exit"
+    printf "> "
 
-read CHOICE
+    read -r CHOICE || exit 0
 
-case $CHOICE in
-    1) cyros-info ;;
-    2) cyros-health ;;
-    3) cyros-benchmark ;;
-    4) cyros-scores ;;
-    5) cyros-profile ;;
-    6) cyros-status ;;
-    *) echo "Invalid option" ;;
-esac
+    case $CHOICE in
+        1) cyros-info ;;
+        2) cyros-health ;;
+        3) cyros-status ;;
+        4) cyros-battery ;;
+        5) cyros-classify ;;
+        6) cyros-benchmark ;;
+        7) cyros-scores ;;
+        8) cyros-profile ;;
+        9)
+            printf "Profile (performance/balanced/powersave/auto): "
+            read -r P && cyros-profile "$P"
+            ;;
+        0|q|Q) exit 0 ;;
+        *) echo "Invalid option" ;;
+    esac
+done

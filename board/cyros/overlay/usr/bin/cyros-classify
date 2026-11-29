@@ -1,0 +1,59 @@
+#!/bin/sh
+#
+# cyros-classify [cpu-percent]
+#
+# Classify the current workload. Prints "<class> <detail>", where class is
+#
+#   gaming       a process from /etc/cyros/games.conf is running
+#   heavy        CPU >= 70% or available memory under 50 MB
+#   interactive  CPU >= 15%
+#   idle         anything else
+#
+# and detail is the game's process name for "gaming", "-" otherwise.
+# Without an argument, CPU use is measured over one second.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+GAMES_CONF="$CYROS_ETC/games.conf"
+
+if [ -n "$1" ]; then
+    CPU=$1
+else
+    set -- $(cyros_cpu_sample) $(sleep 1; cyros_cpu_sample)
+    if [ $# -eq 4 ] && [ "$4" -gt "$2" ]; then
+        CPU=$(( ($3 - $1) * 100 / ($4 - $2) ))
+    else
+        CPU=0
+    fi
+fi
+
+# Print the comm of the first running process that matches games.conf.
+find_game() {
+    [ -r "$GAMES_CONF" ] || return 1
+    PATTERNS=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$GAMES_CONF")
+    [ -n "$PATTERNS" ] || return 1
+    COMM_FILES=$(echo "$CYROS_PROC"/[0-9]*/comm)
+    set -f   # patterns must reach `case`, not be expanded as file names
+    for COMM_FILE in $COMM_FILES; do
+        [ -r "$COMM_FILE" ] || continue
+        read -r COMM < "$COMM_FILE" 2>/dev/null || continue
+        for P in $PATTERNS; do
+            # shellcheck disable=SC2254 # $P is a glob on purpose
+            case "$COMM" in $P) echo "$COMM"; return 0 ;; esac
+        done
+    done
+    return 1
+}
+
+GAME=$(find_game)
+FOUND=$?
+
+if [ "$FOUND" -eq 0 ]; then
+    echo "gaming $GAME"
+elif [ "$CPU" -ge 70 ] || [ "$(cyros_mem_available_kb)" -lt 50000 ]; then
+    echo "heavy -"
+elif [ "$CPU" -ge 15 ]; then
+    echo "interactive -"
+else
+    echo "idle -"
+fi

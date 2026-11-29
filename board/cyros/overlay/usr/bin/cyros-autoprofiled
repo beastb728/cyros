@@ -1,16 +1,60 @@
 #!/bin/sh
+#
+# cyros-autoprofiled [--once]
+#
+# Makes the decision engine's recommendation the active profile and
+# applies it to the hardware. A new recommendation must hold for
+# CYROS_AUTOPROFILE_STABLE consecutive checks (default 2) before it is
+# applied, so short spikes do not flap the governor. Critical-battery
+# recommendations are applied at once. Does nothing in manual mode
+# (see cyros-profile).
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+INTERVAL="${CYROS_AUTOPROFILE_INTERVAL:-5}"
+STABLE="${CYROS_AUTOPROFILE_STABLE:-2}"
+
+cyros_init_dirs
+
+check_once() {
+    [ "$(cyros_mode)" = auto ] || return 0
+
+    REC=$(cyros_read "$CYROS_RUN/recommendation" "")
+    cyros_is_profile "$REC" || return 0
+    CURRENT=$(cyros_profile)
+
+    if [ "$REC" = "$CURRENT" ]; then
+        cyros_write "$CYROS_RUN/pending" ""
+        return 0
+    fi
+
+    set -- $(cyros_read "$CYROS_RUN/pending" "")
+    if [ "$1" = "$REC" ]; then
+        COUNT=$(( $2 + 1 ))
+    else
+        COUNT=1
+    fi
+
+    if [ "$COUNT" -ge "$STABLE" ] || [ "$(cyros_read "$CYROS_RUN/reason")" = battery-critical ]; then
+        cyros_write "$CYROS_ETC/default_profile" "$REC"
+        cyros_write "$CYROS_RUN/pending" ""
+        cyros-applyprofile "$REC" >/dev/null
+        echo "$(cyros_timestamp) $CURRENT -> $REC ($(cyros_read "$CYROS_RUN/reason" auto))" >> "$CYROS_LOG/profile.log"
+    else
+        cyros_write "$CYROS_RUN/pending" "$REC $COUNT"
+    fi
+}
+
+if [ "$1" = "--once" ]; then
+    check_once
+    exit 0
+fi
+
+# Make sure the hardware matches the stored profile after boot.
+cyros-applyprofile >/dev/null
 
 while true
 do
-    if [ -f /tmp/cyros_recommendation ]
-    then
-        RECOMMENDATION=$(cat /tmp/cyros_recommendation)
-
-        if [ "$RECOMMENDATION" != "" ]
-        then
-            echo "$RECOMMENDATION" > /etc/cyros/default_profile
-        fi
-    fi
-
-    sleep 15
+    check_once
+    sleep "$INTERVAL"
 done

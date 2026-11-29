@@ -1,39 +1,31 @@
 #!/bin/sh
+#
+# cyros-status: what CyrOS is doing right now.
 
-PROFILE=$(cat /etc/cyros/default_profile)
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+if [ -d "$CYROS_SYS/devices/system/cpu/cpufreq/policy0" ]; then
+    GOVERNOR=$(cyros_read "$CYROS_SYS/devices/system/cpu/cpufreq/policy0/scaling_governor" "?")
+else
+    GOVERNOR="n/a (no cpufreq)"
+fi
 
 echo "===== CyrOS Status ====="
-
-echo "Current Profile:"
-echo "$PROFILE"
-
+echo "Profile        : $(cyros_profile) ($(cyros_mode) mode)"
+echo "Applied        : $(cyros_read "$CYROS_RUN/applied" "not yet")"
+echo "CPU governor   : $GOVERNOR"
+echo "Recommendation : $(cyros_read "$CYROS_RUN/recommendation" unknown) ($(cyros_read "$CYROS_RUN/reason" -))"
+echo "Workload       : $(cyros_read "$CYROS_RUN/class" unknown)"
+echo "CPU use        : $(cyros_read "$CYROS_RUN/cpu" "?")% now, $(cyros_read "$CYROS_RUN/predicted" "?")% forecast"
+echo "Battery        : $(cyros_battery)"
+echo "Memory free    : $(cyros_mem_available_kb) kB"
+echo "Load average   : $(cat "$CYROS_PROC/loadavg")"
 echo
-
-echo "Recommended Profile:"
-if [ -f /tmp/cyros_recommendation ]
-then
-    cat /tmp/cyros_recommendation
-else
-    echo "unknown"
-fi
-echo
-
-echo "Memory Usage:"
-cyros-health | grep "Memory Usage"
-
-echo
-
-echo "Decision Engine:"
-echo "Running"
-
-echo
-echo "Available Memory:"
-grep MemAvailable /proc/meminfo
-
-echo
-echo "Load Average:"
-cat /proc/loadavg
-
-echo
-echo "AutoProfile:"
-echo "Enabled"
+echo "Services:"
+for D in $CYROS_DAEMONS; do
+    if cyros_daemon_running "$D"; then
+        echo "  $D: running (pid $(cyros_read "$CYROS_RUN/$D.pid"))"
+    else
+        echo "  $D: stopped"
+    fi
+done
