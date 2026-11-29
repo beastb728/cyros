@@ -1,0 +1,84 @@
+#!/bin/sh
+#
+# cyros-applyprofile [profile]
+#
+# Push a power profile to the hardware: the CPU frequency governor, the
+# frequency ceiling and, where the driver has one, the energy/performance
+# preference. With no argument, applies the active profile.
+#
+#   performance  fastest governor, full clock range
+#   balanced     schedutil (or ondemand/conservative), full clock range
+#   powersave    slowest governor available, clocks capped at ~60%
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+PROFILE="${1:-$(cyros_profile)}"
+
+if ! cyros_is_profile "$PROFILE"; then
+    echo "cyros-applyprofile: unknown profile '$PROFILE'" >&2
+    exit 1
+fi
+
+case "$PROFILE" in
+    performance) GOVERNORS="performance schedutil ondemand"; EPP="performance"; CAP=100 ;;
+    balanced)    GOVERNORS="schedutil ondemand conservative powersave"; EPP="balance_performance"; CAP=100 ;;
+    powersave)   GOVERNORS="powersave conservative schedutil ondemand"; EPP="power"; CAP=60 ;;
+esac
+
+CPUFREQ="$CYROS_SYS/devices/system/cpu/cpufreq"
+
+# Pick the first governor from $1 that this policy offers.
+pick_governor() {
+    _avail=" $(cyros_read "$2/scaling_available_governors" "") "
+    for _g in $1; do
+        case "$_avail" in *" $_g "*) echo "$_g"; return 0 ;; esac
+    done
+    return 1
+}
+
+set_value() {
+    [ -w "$1" ] || return 1
+    echo "$2" > "$1" 2>/dev/null
+}
+
+APPLIED=0
+SUMMARY=""
+
+for POLICY in "$CPUFREQ"/policy*; do
+    [ -d "$POLICY" ] || continue
+    NAME=$(basename "$POLICY")
+
+    GOV=$(pick_governor "$GOVERNORS" "$POLICY") || GOV=""
+    if [ -n "$GOV" ] && set_value "$POLICY/scaling_governor" "$GOV"; then
+        :
+    else
+        GOV=$(cyros_read "$POLICY/scaling_governor" "?")
+    fi
+
+    MIN=$(cyros_read "$POLICY/cpuinfo_min_freq" 0)
+    MAX=$(cyros_read "$POLICY/cpuinfo_max_freq" 0)
+    if [ "$MAX" -gt 0 ]; then
+        LIMIT=$(( MAX * CAP / 100 ))
+        [ "$LIMIT" -lt "$MIN" ] && LIMIT=$MIN
+        set_value "$POLICY/scaling_max_freq" "$LIMIT" || true
+    fi
+
+    # intel_pstate / amd-pstate in active mode expose an EPP hint.
+    if [ -f "$POLICY/energy_performance_preference" ]; then
+        set_value "$POLICY/energy_performance_preference" "$EPP" || true
+    fi
+
+    APPLIED=$((APPLIED + 1))
+    SUMMARY="$SUMMARY $NAME=$GOV"
+done
+
+cyros_init_dirs
+
+if [ "$APPLIED" -eq 0 ]; then
+    cyros_write "$CYROS_RUN/applied" "$PROFILE (no cpufreq)"
+    echo "Profile $PROFILE recorded; no CPU frequency scaling on this machine"
+    exit 0
+fi
+
+cyros_write "$CYROS_RUN/applied" "$PROFILE"
+echo "Profile $PROFILE applied:$SUMMARY"

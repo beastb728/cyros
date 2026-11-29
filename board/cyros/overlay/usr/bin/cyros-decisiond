@@ -1,25 +1,57 @@
 #!/bin/sh
+#
+# cyros-decisiond [--once]
+#
+# Decision engine. Every CYROS_DECISION_INTERVAL seconds (default 10) it
+# measures CPU use, classifies the workload, forecasts load from history,
+# reads the battery and recommends a profile. Results go to /run/cyros
+# (recommendation, reason, class, cpu, predicted) and a CSV history in
+# /var/log/cyros/decisions.csv.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+INTERVAL="${CYROS_DECISION_INTERVAL:-10}"
+HISTORY="$CYROS_LOG/decisions.csv"
+
+cyros_init_dirs
+
+decide_once() {
+    CPU=$(cyros_cpu_percent)
+    set -- $(cyros-classify "$CPU")
+    CLASS=$1
+    GAME=$2
+    PREDICTED=$(cyros_predict "$CPU")
+    set -- $(cyros_battery)
+    BAT_CAP=$1
+    BAT_STATUS=$2
+    set -- $(cyros_decide "$CLASS" "$PREDICTED" "$BAT_CAP" "$BAT_STATUS")
+    RECOMMENDATION=$1
+    REASON=$2
+
+    cyros_write "$CYROS_RUN/cpu" "$CPU"
+    cyros_write "$CYROS_RUN/predicted" "$PREDICTED"
+    cyros_write "$CYROS_RUN/class" "$CLASS $GAME"
+    cyros_write "$CYROS_RUN/battery" "$BAT_CAP $BAT_STATUS"
+    cyros_write "$CYROS_RUN/reason" "$REASON"
+    cyros_write "$CYROS_RUN/recommendation" "$RECOMMENDATION"
+
+    cyros_rotate "$HISTORY" 262144
+    [ -f "$HISTORY" ] || echo "time,cpu,predicted,load,mem_avail_kb,battery,battery_status,class,game,recommendation,reason" > "$HISTORY"
+    echo "$(date +%s),$CPU,$PREDICTED,$(cyros_loadavg),$(cyros_mem_available_kb),$BAT_CAP,$BAT_STATUS,$CLASS,$GAME,$RECOMMENDATION,$REASON" >> "$HISTORY"
+}
+
+if [ "$1" = "--once" ]; then
+    decide_once
+    echo "$RECOMMENDATION ($REASON): class=$CLASS cpu=${CPU}% predicted=${PREDICTED}% battery=$BAT_CAP/$BAT_STATUS"
+    exit 0
+fi
+
+# Prime the CPU sampler so the first decision has a real delta.
+cyros_cpu_percent >/dev/null
+sleep 1
 
 while true
 do
-    AVAILABLE=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
-
-    LOAD=$(cut -d' ' -f1 /proc/loadavg)
-    LOAD_INT=$(echo "$LOAD" | cut -d'.' -f1)
-
-    if [ "$AVAILABLE" -lt 50000 ]
-    then
-        RECOMMENDATION="performance"
-
-    elif [ "$LOAD_INT" -eq 0 ]
-    then
-        RECOMMENDATION="powersave"
-
-    else
-        RECOMMENDATION="balanced"
-    fi
-
-    echo "$RECOMMENDATION" > /tmp/cyros_recommendation
-
-    sleep 10
+    decide_once
+    sleep "$INTERVAL"
 done
