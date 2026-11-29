@@ -1,0 +1,154 @@
+#!/bin/sh
+#
+# cyros-update status
+# cyros-update install <bundle.tar | http(s)://.../bundle.tar> [--sha256 HASH] [--force]
+# cyros-update rollback
+#
+# Installs a CyrOS update bundle (made with `make bundle`). The payload
+# checksum is verified before anything is touched; --sha256 also checks
+# the whole bundle against a hash you got from a trusted place (the
+# bundle's own checksum only guards against corruption). The files being
+# replaced are saved first, so `cyros-update rollback` restores the
+# previous version. Your configuration files are never overwritten.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+ROOT="${CYROS_ROOT:-}"
+INIT="${CYROS_INIT:-/etc/init.d/S99cyros}"
+STATE="$CYROS_LIB/update"
+VERSION_FILE="$ROOT/etc/cyros/version"
+
+cyros_init_dirs
+mkdir -p "$STATE"
+
+die() {
+    echo "cyros-update: $*" >&2
+    exit 1
+}
+
+current_version() {
+    cyros_read "$VERSION_FILE" unknown
+}
+
+restart_services() {
+    [ -x "$INIT" ] && "$INIT" "$1" >/dev/null 2>&1
+    return 0
+}
+
+status() {
+    echo "===== CyrOS Update ====="
+    echo "Version   : $(current_version)"
+    echo "Updated   : $(cyros_read "$STATE/last" never)"
+    if [ -f "$STATE/rollback.tar.gz" ]; then
+        echo "Rollback  : available (to $(cyros_read "$STATE/rollback.version" unknown))"
+    else
+        echo "Rollback  : not available"
+    fi
+}
+
+install_bundle() {
+    SRC=""
+    HASH=""
+    FORCE=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --sha256) HASH=$2; shift 2 ;;
+            --force) FORCE=1; shift ;;
+            *) SRC=$1; shift ;;
+        esac
+    done
+    [ -n "$SRC" ] || die "usage: cyros-update install <bundle> [--sha256 HASH] [--force]"
+
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/cyros-update.XXXXXX") || die "cannot create a work directory"
+    trap 'rm -rf "$WORK"' EXIT
+
+    case "$SRC" in
+        http://*|https://*)
+            echo "Downloading $SRC"
+            wget -q -O "$WORK/bundle.tar" "$SRC" || die "download failed"
+            ;;
+        *)
+            [ -f "$SRC" ] || die "no such file: $SRC"
+            cp "$SRC" "$WORK/bundle.tar"
+            ;;
+    esac
+
+    if [ -n "$HASH" ]; then
+        GOT=$(sha256sum "$WORK/bundle.tar" | cut -d' ' -f1)
+        [ "$GOT" = "$HASH" ] || die "bundle checksum mismatch (expected $HASH, got $GOT)"
+    fi
+
+    mkdir "$WORK/b"
+    (cd "$WORK/b" && tar xf ../bundle.tar) 2>/dev/null || die "not a CyrOS update bundle"
+    for f in manifest payload.tar.gz payload.sha256; do
+        [ -f "$WORK/b/$f" ] || die "not a CyrOS update bundle (missing $f)"
+    done
+    (cd "$WORK/b" && sha256sum -c payload.sha256 >/dev/null 2>&1) || die "payload is corrupt (checksum mismatch)"
+
+    NEW=$(sed -n 's/^VERSION=//p' "$WORK/b/manifest")
+    OLD=$(current_version)
+    [ -n "$NEW" ] || die "manifest has no version"
+    if [ "$NEW" = "$OLD" ] && [ "$FORCE" -eq 0 ]; then
+        echo "CyrOS $NEW is already installed (use --force to reinstall)"
+        exit 0
+    fi
+
+    # Save the files the update will replace, and note the ones it adds.
+    gunzip -c "$WORK/b/payload.tar.gz" | tar tf - | sed -n 's#^\./##p' | grep -v '/$' > "$WORK/files" ||
+        die "cannot read the payload"
+    : > "$WORK/existing"
+    : > "$WORK/added"
+    while read -r f; do
+        if [ -e "$ROOT/$f" ]; then echo "$f" >> "$WORK/existing"; else echo "$f" >> "$WORK/added"; fi
+    done < "$WORK/files"
+    if [ -s "$WORK/existing" ]; then
+        (cd "$ROOT/" && tar cf - $(cat "$WORK/existing")) | gzip > "$WORK/rollback.tar.gz" ||
+            die "cannot back up the current files"
+    else
+        : | gzip > "$WORK/rollback.tar.gz"
+    fi
+
+    echo "Updating CyrOS $OLD -> $NEW"
+    restart_services stop
+    if ! gunzip -c "$WORK/b/payload.tar.gz" | (cd "$ROOT/" && tar xf -); then
+        echo "Install failed; restoring the previous files" >&2
+        gunzip -c "$WORK/rollback.tar.gz" | (cd "$ROOT/" && tar xf -)
+        restart_services start
+        exit 1
+    fi
+    mv -f "$WORK/rollback.tar.gz" "$STATE/rollback.tar.gz"
+    mv -f "$WORK/added" "$STATE/rollback.added"
+    cyros_write "$STATE/rollback.version" "$OLD"
+    cyros_write "$STATE/last" "$(cyros_timestamp) ($OLD -> $NEW)"
+    sync
+    restart_services start
+    cyros_log "updated $OLD -> $NEW"
+    echo "CyrOS $NEW installed. Undo with: cyros-update rollback"
+}
+
+rollback() {
+    [ -f "$STATE/rollback.tar.gz" ] || die "no previous version to roll back to"
+    TO=$(cyros_read "$STATE/rollback.version" unknown)
+    FROM=$(current_version)
+    echo "Rolling back CyrOS $FROM -> $TO"
+    restart_services stop
+    gunzip -c "$STATE/rollback.tar.gz" | (cd "$ROOT/" && tar xf -) || die "restore failed"
+    if [ -f "$STATE/rollback.added" ]; then
+        while read -r f; do
+            [ -n "$f" ] && rm -f "$ROOT/$f"
+        done < "$STATE/rollback.added"
+    fi
+    rm -f "$STATE/rollback.tar.gz" "$STATE/rollback.added" "$STATE/rollback.version"
+    cyros_write "$STATE/last" "$(cyros_timestamp) (rollback $FROM -> $TO)"
+    sync
+    restart_services start
+    cyros_log "rolled back $FROM -> $TO"
+    echo "CyrOS $TO restored"
+}
+
+case "$1" in
+    status|"") status ;;
+    install) shift; install_bundle "$@" ;;
+    rollback) rollback ;;
+    *) sed -n '3,5s/^# //p' "$0"; exit 1 ;;
+esac

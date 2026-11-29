@@ -4,19 +4,22 @@
 #   make run        boot the image in QEMU on this terminal
 #   make test       run the shell test suite on the host
 #   make lint       shellcheck every CyrOS script
+#   make bundle     build an update bundle in output/ (cyros-update install)
 #   make menuconfig / linux-menuconfig / clean / distclean
 
 BUILDROOT     := buildroot
 BUILDROOT_REF := aed60cba39aa2e3e189f8520412c807bf7fcb768
 DEFCONFIG     := $(CURDIR)/board/cyros/configs/cyros_defconfig
-BR_MAKE       := $(MAKE) -C $(BUILDROOT)
+BR_MAKE       := $(MAKE) -C $(BUILDROOT) BR2_EXTERNAL=$(CURDIR)
 SCRIPTS       := $(wildcard board/cyros/overlay/usr/bin/*) \
                  board/cyros/overlay/usr/lib/cyros/common.sh \
                  board/cyros/overlay/etc/init.d/S99cyros \
                  board/cyros/overlay/etc/profile.d/cyros.sh \
-                 board/cyros/post-image.sh tests/run.sh
+                 board/cyros/overlay/usr/lib/cyros/autologin \
+                 board/cyros/post-build.sh board/cyros/post-image.sh \
+                 scripts/make-bundle.sh tests/run.sh
 
-.PHONY: all build config menuconfig linux-menuconfig savedefconfig run test lint clean distclean
+.PHONY: all build config bundle menuconfig linux-menuconfig savedefconfig run test lint clean distclean
 
 all: build
 
@@ -43,7 +46,11 @@ run:
 	$(BUILDROOT)/output/images/start-qemu.sh --serial-only
 
 test:
+	$(MAKE) -C src/ui
 	sh tests/run.sh
+
+bundle:
+	sh scripts/make-bundle.sh output
 
 lint:
 	shellcheck -s sh -e SC1090,SC1091,SC2086 $(SCRIPTS)

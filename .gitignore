@@ -1,2 +1,4 @@
 *.swp
 *~
+src/ui/cyros-ui
+output/
