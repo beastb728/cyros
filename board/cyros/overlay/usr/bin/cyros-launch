@@ -1,0 +1,78 @@
+#!/bin/sh
+#
+# cyros-launch <number | name>
+#
+# Start a game from the library (/etc/cyros/library.conf). While it runs
+# CyrOS treats the system as gaming and, in auto mode, switches to the
+# game's profile straight away instead of waiting for the next decision.
+# Play time is recorded in /var/lib/cyros/playtime.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+LIBRARY="$CYROS_ETC/library.conf"
+PLAYTIME="$CYROS_LIB/playtime"
+
+if [ $# -eq 0 ]; then
+    echo "Usage: cyros-launch <number | name>"
+    cyros-games
+    exit 1
+fi
+
+ENTRY=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$LIBRARY" 2>/dev/null |
+    awk -F'|' -v want="$*" '
+        { name = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+          if (want == NR || tolower(want) == tolower(name)) { print; exit } }')
+
+if [ -z "$ENTRY" ]; then
+    echo "cyros-launch: no game '$*' in $LIBRARY" >&2
+    exit 1
+fi
+
+NAME=$(echo "$ENTRY" | cut -d'|' -f1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+COMMAND=$(echo "$ENTRY" | cut -d'|' -f2- | sed 's/^[[:space:]]*//')
+KEY=$(echo "$NAME" | tr ' ' '_')
+
+cyros_init_dirs
+cyros_log "launch $NAME: $COMMAND"
+echo "Launching $NAME"
+
+START=$(date +%s)
+rm -f "$CYROS_RUN/launched"
+# The game's shell records itself as the launched game before it starts,
+# so the classifier sees it from the first instant. The explicit
+# redirection keeps the terminal as its stdin (a background job would
+# otherwise get /dev/null).
+CYROS_LAUNCH_KEY=$KEY CYROS_LAUNCH_CMD=$COMMAND CYROS_LAUNCH_MARK="$CYROS_RUN/launched" \
+    sh -c 'echo "$$ $CYROS_LAUNCH_KEY" > "$CYROS_LAUNCH_MARK"; exec sh -c "$CYROS_LAUNCH_CMD"' 0<&0 &
+PID=$!
+i=0
+while [ ! -s "$CYROS_RUN/launched" ] && [ $i -lt 20 ]; do
+    sleep 0.05 2>/dev/null || sleep 1
+    i=$((i + 1))
+done
+
+# Switch profile now rather than on the next decision cycle.
+if [ "$(cyros_mode)" = auto ]; then
+    cyros-decisiond --once >/dev/null 2>&1
+    cyros-autoprofiled --now >/dev/null 2>&1
+fi
+
+trap 'kill "$PID" 2>/dev/null' INT TERM
+wait "$PID"
+STATUS=$?
+END=$(date +%s)
+rm -f "$CYROS_RUN/launched"
+
+SECS=$((END - START))
+TMP="$PLAYTIME.new.$$"
+touch "$PLAYTIME"
+awk -F'\t' -v OFS='\t' -v n="$NAME" -v s="$SECS" -v d="$(date '+%Y-%m-%d')" '
+    $1 == n { $2 += s; $3 += 1; $4 = d; found = 1 }
+    { print }
+    END { if (!found) print n, s, 1, d }' "$PLAYTIME" > "$TMP"
+mv -f "$TMP" "$PLAYTIME"
+
+cyros-learn >/dev/null 2>&1
+cyros_log "exit $NAME after ${SECS}s (status $STATUS)"
+echo "$NAME exited after $((SECS / 60))m $((SECS % 60))s"
+exit "$STATUS"

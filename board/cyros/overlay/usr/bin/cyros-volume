@@ -1,0 +1,39 @@
+#!/bin/sh
+#
+# cyros-volume              show the master volume
+# cyros-volume <0-100>      set it, in percent
+# cyros-volume up|down      change it by 5 points
+# cyros-volume mute|unmute
+#
+# Uses ALSA's amixer on the first sound card's Master (or PCM) control.
+
+if ! command -v amixer >/dev/null 2>&1; then
+    echo "amixer not available"
+    exit 1
+fi
+if [ ! -e /proc/asound/cards ] || grep -q 'no soundcards' /proc/asound/cards; then
+    echo "No sound card found"
+    exit 1
+fi
+
+CONTROL=Master
+amixer sget "$CONTROL" >/dev/null 2>&1 || CONTROL=PCM
+if ! amixer sget "$CONTROL" >/dev/null 2>&1; then
+    echo "No Master or PCM mixer control"
+    exit 1
+fi
+
+case "$1" in
+    "") ;;
+    up) amixer -q sset "$CONTROL" 5%+ unmute ;;
+    down) amixer -q sset "$CONTROL" 5%- ;;
+    mute) amixer -q sset "$CONTROL" mute ;;
+    unmute) amixer -q sset "$CONTROL" unmute ;;
+    *[!0-9]*) echo "Usage: cyros-volume [0-100|up|down|mute|unmute]"; exit 1 ;;
+    *) amixer -q sset "$CONTROL" "$1%" unmute ;;
+esac
+
+amixer sget "$CONTROL" | awk -v c="$CONTROL" '/%/ {
+    match($0, /\[[0-9]+%\]/); v = substr($0, RSTART + 1, RLENGTH - 2)
+    m = ($0 ~ /\[off\]/) ? " (muted)" : ""
+    print c ": " v m; exit }'

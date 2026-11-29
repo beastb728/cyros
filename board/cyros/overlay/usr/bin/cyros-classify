@@ -4,12 +4,14 @@
 #
 # Classify the current workload. Prints "<class> <detail>", where class is
 #
-#   gaming       a process from /etc/cyros/games.conf is running
-#   heavy        CPU >= 70% or available memory under 50 MB
-#   interactive  CPU >= 15%
+#   gaming       a game started by cyros-launch is running, or a process
+#                from /etc/cyros/games.conf is
+#   heavy        CPU >= HEAVY_CPU or available memory under LOW_MEM_KB
+#   interactive  CPU >= INTERACTIVE_CPU
 #   idle         anything else
 #
-# and detail is the game's process name for "gaming", "-" otherwise.
+# (thresholds from /etc/cyros/cyros.conf) and detail is the game's name
+# for "gaming", "-" otherwise.
 # Without an argument, CPU use is measured over one second.
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
@@ -45,14 +47,22 @@ find_game() {
     return 1
 }
 
-GAME=$(find_game)
+# A game started through cyros-launch: "<pid> <name>" in $CYROS_RUN/launched.
+launched_game() {
+    set -- $(cyros_read "$CYROS_RUN/launched" "")
+    [ $# -ge 2 ] && kill -0 "$1" 2>/dev/null || return 1
+    shift
+    echo "$*" | tr ' ' '_'
+}
+
+GAME=$(launched_game) || GAME=$(find_game)
 FOUND=$?
 
 if [ "$FOUND" -eq 0 ]; then
     echo "gaming $GAME"
-elif [ "$CPU" -ge 70 ] || [ "$(cyros_mem_available_kb)" -lt 50000 ]; then
+elif [ "$CPU" -ge "$HEAVY_CPU" ] || [ "$(cyros_mem_available_kb)" -lt "$LOW_MEM_KB" ]; then
     echo "heavy -"
-elif [ "$CPU" -ge 15 ]; then
+elif [ "$CPU" -ge "$INTERACTIVE_CPU" ]; then
     echo "interactive -"
 else
     echo "idle -"

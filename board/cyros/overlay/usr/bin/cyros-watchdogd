@@ -1,0 +1,58 @@
+#!/bin/sh
+#
+# cyros-watchdogd [--once]
+#
+# Restarts any CyrOS service that has died. Checks every
+# WATCHDOG_INTERVAL seconds. A service that has to be restarted more than
+# 5 times in 10 minutes is left stopped and reported in syslog, so a
+# broken service cannot spin in a restart loop.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+INTERVAL="${CYROS_WATCHDOG_INTERVAL:-$WATCHDOG_INTERVAL}"
+WATCHED="cyros-telemetryd cyros-decisiond cyros-autoprofiled"
+MAX_RESTARTS=5
+WINDOW=600
+
+cyros_init_dirs
+
+start_daemon() {
+    ${CYROS_SSD:-start-stop-daemon} -S -q -b -m -p "$CYROS_RUN/$1.pid" -x "${CYROS_BINDIR:-/usr/bin}/$1"
+}
+
+check_once() {
+    NOW=$(date +%s)
+    for D in $WATCHED; do
+        cyros_daemon_running "$D" && continue
+        [ -f "$CYROS_RUN/$D.disabled" ] && continue
+        # Never started (no pid file): the init script owns it.
+        [ -f "$CYROS_RUN/$D.pid" ] || continue
+
+        # Restart times within the window, one per line.
+        HIST="$CYROS_RUN/$D.restarts"
+        RECENT=$(awk -v now="$NOW" -v w="$WINDOW" 'now - $1 < w' "$HIST" 2>/dev/null)
+        COUNT=$(echo "$RECENT" | grep -c .)
+        if [ "$COUNT" -ge "$MAX_RESTARTS" ]; then
+            touch "$CYROS_RUN/$D.disabled"
+            cyros_log "watchdog: $D crashed $COUNT times in $((WINDOW / 60)) min, giving up"
+            continue
+        fi
+        { [ -n "$RECENT" ] && echo "$RECENT"; echo "$NOW"; } > "$HIST"
+        if start_daemon "$D"; then
+            cyros_log "watchdog: restarted $D"
+        else
+            cyros_log "watchdog: failed to restart $D"
+        fi
+    done
+}
+
+if [ "$1" = "--once" ]; then
+    check_once
+    exit 0
+fi
+
+while true
+do
+    sleep "$INTERVAL"
+    check_once
+done

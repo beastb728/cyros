@@ -13,6 +13,34 @@ CYROS_LOG="${CYROS_LOG:-/var/log/cyros}"
 
 CYROS_PROFILES="performance balanced powersave"
 
+# --- configuration --------------------------------------------------------
+# Defaults; /etc/cyros/cyros.conf overrides them.
+
+TELEMETRY_INTERVAL=5
+DECISION_INTERVAL=10
+AUTOPROFILE_INTERVAL=5
+AUTOPROFILE_STABLE=2
+WATCHDOG_INTERVAL=15
+HEAVY_CPU=70
+INTERACTIVE_CPU=15
+IDLE_FORECAST=10
+LOW_MEM_KB=50000
+BATTERY_CRITICAL=15
+BATTERY_LOW=30
+THERMAL_HOT=80
+THERMAL_CRITICAL=90
+POWERSAVE_FREQ_CAP=60
+LEARN_MIN_SAMPLES=30
+BACKLIGHT_PERFORMANCE=
+BACKLIGHT_BALANCED=
+BACKLIGHT_POWERSAVE=
+TDP_PERFORMANCE=
+TDP_BALANCED=
+TDP_POWERSAVE=
+
+# shellcheck disable=SC1091
+[ -r "$CYROS_ETC/cyros.conf" ] && . "$CYROS_ETC/cyros.conf"
+
 cyros_init_dirs() {
     mkdir -p "$CYROS_RUN" "$CYROS_LIB" "$CYROS_LOG" 2>/dev/null || true
 }
@@ -51,6 +79,16 @@ cyros_rotate() {
 
 cyros_timestamp() {
     date '+%Y-%m-%d %H:%M:%S'
+}
+
+# Log an event to syslog (tag "cyros") and to /var/log/cyros/cyros.log.
+cyros_log() {
+    if [ "${CYROS_SYSLOG:-yes}" = yes ]; then
+        logger -t cyros "$*" 2>/dev/null || true
+    fi
+    mkdir -p "$CYROS_LOG" 2>/dev/null
+    cyros_rotate "$CYROS_LOG/cyros.log" 131072
+    echo "$(cyros_timestamp) $*" >> "$CYROS_LOG/cyros.log" 2>/dev/null || true
 }
 
 # --- memory / load --------------------------------------------------------
@@ -140,6 +178,21 @@ cyros_battery() {
     echo "$_cap $(cyros_read "$_b/status" Unknown | tr ' ' '_')"
 }
 
+# --- thermal --------------------------------------------------------------
+
+# Print the hottest thermal zone in whole degrees C, or "none".
+cyros_temp() {
+    _max=""
+    for _z in "$CYROS_SYS"/class/thermal/thermal_zone*; do
+        [ -r "$_z/temp" ] || continue
+        _t=$(cyros_read "$_z/temp" "")
+        case "$_t" in ''|*[!0-9-]*) continue ;; esac
+        _t=$(( _t / 1000 ))
+        if [ -z "$_max" ] || [ "$_t" -gt "$_max" ]; then _max=$_t; fi
+    done
+    echo "${_max:-none}"
+}
+
 # --- profiles -------------------------------------------------------------
 
 cyros_profile() {
@@ -154,7 +207,7 @@ cyros_mode() {
 
 # --- services -------------------------------------------------------------
 
-CYROS_DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled"
+CYROS_DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-watchdogd"
 
 cyros_daemon_running() {
     _pid=$(cyros_read "$CYROS_RUN/$1.pid" "")
@@ -193,34 +246,90 @@ cyros_predict() {
 
 # --- policy ---------------------------------------------------------------
 
-# cyros_decide CLASS PREDICTED_CPU BATTERY_CAPACITY BATTERY_STATUS
-# Print "<profile> <reason>".
+# Print "<profile> <source>" for a game with its own profile, where source
+# is "user" (/etc/cyros/game-profiles.conf) or "learned" (written by
+# cyros-learn), or nothing. User entries win over learned ones.
+cyros_game_profile() {
+    [ -n "$1" ] && [ "$1" != "-" ] || return 1
+    if [ -r "$CYROS_ETC/game-profiles.conf" ]; then
+        _p=$(awk -F= -v g="$1" '
+            /^[[:space:]]*(#|$)/ { next }
+            { k = $1; v = $2
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+              gsub(/[[:space:]]+/, "_", k)
+              if (k == g) { print v; exit } }' "$CYROS_ETC/game-profiles.conf")
+        if cyros_is_profile "$_p"; then echo "$_p user"; return 0; fi
+    fi
+    if [ -r "$CYROS_LIB/learned-profiles" ]; then
+        _p=$(awk -v g="$1" '$1 == g { print $2; exit }' "$CYROS_LIB/learned-profiles")
+        if cyros_is_profile "$_p"; then echo "$_p learned"; return 0; fi
+    fi
+    return 1
+}
+
+# cyros_decide CLASS PREDICTED_CPU BATTERY_CAPACITY BATTERY_STATUS [TEMP_C] [GAME]
+# Print "<profile> <reason>". Rules, first match wins:
+#   battery critical        -> powersave
+#   temperature critical    -> powersave
+#   gaming                  -> the game's own profile, else performance;
+#                              performance drops to balanced on low battery
+#   heavy / high forecast   -> performance
+#   idle and quiet forecast -> powersave
+#   low battery, light load -> powersave
+#   otherwise               -> balanced
+# Then, when hot, performance is lowered to balanced.
 cyros_decide() {
     _class=$1
     _pred=$2
     _cap=$3
     _status=$4
+    _temp=${5:-none}
+    _game=${6:--}
 
     _on_battery=0
     if [ "$_cap" != "none" ] && [ "$_status" = "Discharging" ]; then
         _on_battery=1
     fi
-
-    if [ "$_on_battery" -eq 1 ] && [ "$_cap" -le 15 ]; then
-        echo "powersave battery-critical"
-    elif [ "$_class" = "gaming" ]; then
-        if [ "$_on_battery" -eq 1 ] && [ "$_cap" -le 30 ]; then
-            echo "balanced gaming-low-battery"
-        else
-            echo "performance gaming"
-        fi
-    elif [ "$_class" = "heavy" ] || [ "$_pred" -ge 70 ]; then
-        echo "performance high-load"
-    elif [ "$_class" = "idle" ] && [ "$_pred" -lt 10 ]; then
-        echo "powersave idle"
-    elif [ "$_on_battery" -eq 1 ] && [ "$_cap" -le 30 ] && [ "$_pred" -lt 40 ]; then
-        echo "powersave battery-low"
-    else
-        echo "balanced default"
+    _hot=0
+    _critical=0
+    if [ "$_temp" != "none" ]; then
+        [ "$_temp" -ge "$THERMAL_HOT" ] && _hot=1
+        [ "$_temp" -ge "$THERMAL_CRITICAL" ] && _critical=1
     fi
+
+    if [ "$_on_battery" -eq 1 ] && [ "$_cap" -le "$BATTERY_CRITICAL" ]; then
+        _r="powersave battery-critical"
+    elif [ "$_critical" -eq 1 ]; then
+        _r="powersave thermal-critical"
+    elif [ "$_class" = "gaming" ]; then
+        if _gp=$(cyros_game_profile "$_game"); then
+            set -- $_gp
+            _r="$1 game-$2"
+        else
+            _r="performance gaming"
+        fi
+        if [ "${_r%% *}" = performance ] && [ "$_on_battery" -eq 1 ] && [ "$_cap" -le "$BATTERY_LOW" ]; then
+            _r="balanced gaming-low-battery"
+        fi
+    elif [ "$_class" = "heavy" ] || [ "$_pred" -ge "$HEAVY_CPU" ]; then
+        _r="performance high-load"
+    elif [ "$_class" = "idle" ] && [ "$_pred" -lt "$IDLE_FORECAST" ]; then
+        _r="powersave idle"
+    elif [ "$_on_battery" -eq 1 ] && [ "$_cap" -le "$BATTERY_LOW" ] && [ "$_pred" -lt 40 ]; then
+        _r="powersave battery-low"
+    else
+        _r="balanced default"
+    fi
+
+    if [ "$_hot" -eq 1 ] && [ "${_r%% *}" = performance ]; then
+        _r="balanced thermal-hot"
+    fi
+    echo "$_r"
+}
+
+# Reasons that bypass autoprofiled's hysteresis.
+cyros_urgent_reason() {
+    case "$1" in battery-critical|thermal-critical) return 0 ;; esac
+    return 1
 }

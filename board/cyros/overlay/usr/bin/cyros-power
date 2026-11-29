@@ -1,0 +1,28 @@
+#!/bin/sh
+#
+# cyros-power suspend|poweroff|reboot|status
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+case "$1" in
+    suspend)
+        if ! grep -qw mem "$CYROS_SYS/power/state" 2>/dev/null; then
+            echo "Suspend is not supported on this machine"
+            exit 1
+        fi
+        cyros_log "suspend"
+        sync
+        echo mem > "$CYROS_SYS/power/state"
+        cyros_log "resume"
+        # The world moved on while asleep; re-apply the profile.
+        cyros-applyprofile >/dev/null 2>&1
+        ;;
+    poweroff|shutdown) cyros_log "poweroff"; sync; poweroff ;;
+    reboot) cyros_log "reboot"; sync; reboot ;;
+    status|"")
+        echo "Sleep states: $(cat "$CYROS_SYS/power/state" 2>/dev/null || echo none)"
+        echo "Battery     : $(cyros_battery)"
+        echo "Profile     : $(cyros_profile) ($(cyros_mode))"
+        ;;
+    *) echo "Usage: cyros-power suspend|poweroff|reboot|status"; exit 1 ;;
+esac

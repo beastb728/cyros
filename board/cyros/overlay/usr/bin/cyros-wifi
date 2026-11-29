@@ -1,0 +1,111 @@
+#!/bin/sh
+#
+# cyros-wifi status              interface, network and address
+# cyros-wifi scan                list nearby networks
+# cyros-wifi connect SSID [PASS] join a network and remember it
+# cyros-wifi forget SSID         remove a remembered network
+# cyros-wifi off                 disconnect
+#
+# Uses wpa_supplicant with /etc/wpa_supplicant.conf and udhcpc. Needs a
+# kernel driver and firmware for the Wi-Fi chip.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+CONF="${CYROS_WPA_CONF:-/etc/wpa_supplicant.conf}"
+IFACE=""
+for d in "$CYROS_SYS"/class/net/*; do
+    if [ -d "$d/wireless" ]; then IFACE=$(basename "$d"); break; fi
+done
+
+if [ -z "$IFACE" ]; then
+    echo "No Wi-Fi interface found (missing driver or firmware?)"
+    exit 1
+fi
+
+ensure_running() {
+    [ -f "$CONF" ] || printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n' > "$CONF"
+    chmod 600 "$CONF"
+    ip link set "$IFACE" up
+    if ! wpa_cli -i "$IFACE" status >/dev/null 2>&1; then
+        wpa_supplicant -B -i "$IFACE" -c "$CONF" >/dev/null || exit 1
+        sleep 1
+    fi
+}
+
+forget() {
+    [ -f "$CONF" ] || return 0
+    awk -v s="ssid=\"$1\"" '
+        /^network=\{/ { block = $0 "\n"; inb = 1; keep = 1; next }
+        inb {
+            block = block $0 "\n"
+            t = $0; gsub(/^[[:space:]]+/, "", t)
+            if (t == s) keep = 0
+            if (t == "}") { if (keep) printf "%s", block; inb = 0 }
+            next
+        }
+        { print }' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+}
+
+case "$1" in
+    status|"")
+        echo "Interface: $IFACE"
+        if wpa_cli -i "$IFACE" status >/dev/null 2>&1; then
+            wpa_cli -i "$IFACE" status | grep -E '^(ssid|wpa_state|ip_address)='
+        else
+            echo "wpa_state=STOPPED"
+        fi
+        ;;
+    scan)
+        ensure_running
+        wpa_cli -i "$IFACE" scan >/dev/null
+        sleep 3
+        wpa_cli -i "$IFACE" scan_results | awk -F'\t' 'NR > 1 && $5 != "" {
+            sec = ($4 ~ /WPA|RSN|SAE/) ? "secured" : "open"
+            printf "%-32s %5s dBm  %s\n", $5, $3, sec }' | sort -u
+        ;;
+    connect)
+        [ -n "$2" ] || { echo "Usage: cyros-wifi connect SSID [PASSPHRASE]"; exit 1; }
+        ensure_running
+        forget "$2"
+        if [ -n "$3" ]; then
+            wpa_passphrase "$2" "$3" | grep -v '#psk=' >> "$CONF"
+        else
+            printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' "$2" >> "$CONF"
+        fi
+        wpa_cli -i "$IFACE" reconfigure >/dev/null
+        printf 'Connecting to %s' "$2"
+        i=0
+        while [ $i -lt 15 ]; do
+            if wpa_cli -i "$IFACE" status | grep -q '^wpa_state=COMPLETED'; then
+                echo
+                if udhcpc -i "$IFACE" -q -n -t 5 >/dev/null 2>&1; then
+                    "$0" status
+                    exit 0
+                fi
+                echo "Associated but no DHCP lease"
+                exit 1
+            fi
+            printf .
+            sleep 1
+            i=$((i + 1))
+        done
+        echo
+        echo "Could not connect"
+        exit 1
+        ;;
+    forget)
+        [ -n "$2" ] || { echo "Usage: cyros-wifi forget SSID"; exit 1; }
+        forget "$2"
+        wpa_cli -i "$IFACE" reconfigure >/dev/null 2>&1
+        echo "Forgot $2"
+        ;;
+    off)
+        wpa_cli -i "$IFACE" terminate >/dev/null 2>&1
+        ip link set "$IFACE" down
+        echo "Wi-Fi off"
+        ;;
+    *)
+        sed -n '3,7s/^# //p' "$0"
+        exit 1
+        ;;
+esac

@@ -10,13 +10,29 @@ else
     GOVERNOR="n/a (no cpufreq)"
 fi
 
+set -- $(cyros_read "$CYROS_RUN/class" "unknown -")
+CLASS=$1
+GAME=$2
+WORKLOAD=$CLASS
+if [ "$CLASS" = gaming ]; then
+    WORKLOAD="gaming: $GAME"
+    if GP=$(cyros_game_profile "$GAME"); then
+        set -- $GP
+        WORKLOAD="$WORKLOAD (own profile: $1, $2)"
+    fi
+fi
+
+TEMP=$(cyros_temp)
+[ "$TEMP" = none ] && TEMP="n/a" || TEMP="$TEMP C"
+
 echo "===== CyrOS Status ====="
 echo "Profile        : $(cyros_profile) ($(cyros_mode) mode)"
 echo "Applied        : $(cyros_read "$CYROS_RUN/applied" "not yet")"
 echo "CPU governor   : $GOVERNOR"
 echo "Recommendation : $(cyros_read "$CYROS_RUN/recommendation" unknown) ($(cyros_read "$CYROS_RUN/reason" -))"
-echo "Workload       : $(cyros_read "$CYROS_RUN/class" unknown)"
+echo "Workload       : $WORKLOAD"
 echo "CPU use        : $(cyros_read "$CYROS_RUN/cpu" "?")% now, $(cyros_read "$CYROS_RUN/predicted" "?")% forecast"
+echo "Temperature    : $TEMP"
 echo "Battery        : $(cyros_battery)"
 echo "Memory free    : $(cyros_mem_available_kb) kB"
 echo "Load average   : $(cat "$CYROS_PROC/loadavg")"
@@ -25,6 +41,8 @@ echo "Services:"
 for D in $CYROS_DAEMONS; do
     if cyros_daemon_running "$D"; then
         echo "  $D: running (pid $(cyros_read "$CYROS_RUN/$D.pid"))"
+    elif [ -f "$CYROS_RUN/$D.disabled" ]; then
+        echo "  $D: failed (crashed repeatedly; see /var/log/cyros/cyros.log)"
     else
         echo "  $D: stopped"
     fi
