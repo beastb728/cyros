@@ -1,8 +1,45 @@
 #!/bin/sh
 #
-# cyros-battery: show battery charge and state from /sys/class/power_supply.
+# cyros-battery                  charge, state, draw, time left, health
+# cyros-battery --limit [N|off]  apply a charge limit: N percent, off, or
+#                                (no argument) CHARGE_LIMIT from cyros.conf
+#
+# A charge limit (e.g. 80%) makes a battery that spends its life on the
+# charger last much longer. It needs a driver that exposes
+# charge_control_end_threshold.
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+if [ "$1" = "--limit" ]; then
+    DIR=$(cyros_battery_dir) || { echo "No battery found"; exit 1; }
+    END="$DIR/charge_control_end_threshold"
+    if [ ! -w "$END" ]; then
+        echo "This battery does not support a charge limit"
+        exit 1
+    fi
+    LIMIT=${2:-$CHARGE_LIMIT}
+    case "$LIMIT" in
+        ""|off|100) LIMIT=100 ;;
+        *[!0-9]*) echo "Usage: cyros-battery --limit [50-100|off]"; exit 1 ;;
+    esac
+    if [ "$LIMIT" -lt 50 ] || [ "$LIMIT" -gt 100 ]; then
+        echo "Charge limit must be between 50 and 100"
+        exit 1
+    fi
+    echo "$LIMIT" > "$END" || exit 1
+    # Resume charging 5 points below the limit, where supported.
+    START="$DIR/charge_control_start_threshold"
+    if [ -w "$START" ]; then
+        if [ "$LIMIT" -eq 100 ]; then echo 0 > "$START"; else echo $((LIMIT - 5)) > "$START"; fi
+    fi
+    if [ "$LIMIT" -eq 100 ]; then
+        echo "Charge limit off"
+    else
+        echo "Charge limit: ${LIMIT}%"
+    fi
+    cyros_log "charge limit set to ${LIMIT}%"
+    exit 0
+fi
 
 set -- $(cyros_battery)
 CAPACITY=$1
@@ -29,3 +66,15 @@ if [ -n "$POWER" ] && [ "$POWER" -gt 0 ]; then
         echo "Remaining: $((MINUTES / 60))h $((MINUTES % 60))m"
     fi
 fi
+
+# Health: how much of the design capacity is left.
+FULL=$(cyros_read "$DIR/energy_full" "$(cyros_read "$DIR/charge_full" "")")
+DESIGN=$(cyros_read "$DIR/energy_full_design" "$(cyros_read "$DIR/charge_full_design" "")")
+if [ -n "$FULL" ] && [ -n "$DESIGN" ] && [ "$DESIGN" -gt 0 ]; then
+    echo "Health   : $((FULL * 100 / DESIGN))% of design capacity"
+fi
+CYCLES=$(cyros_read "$DIR/cycle_count" "")
+[ -n "$CYCLES" ] && [ "$CYCLES" -gt 0 ] && echo "Cycles   : $CYCLES"
+LIMIT=$(cyros_read "$DIR/charge_control_end_threshold" "")
+[ -n "$LIMIT" ] && [ "$LIMIT" -lt 100 ] && echo "Limit    : charging stops at ${LIMIT}%"
+exit 0

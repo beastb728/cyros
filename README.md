@@ -1,6 +1,6 @@
 # CyrOS
 
-A small Linux image for handheld gaming devices, built with [Buildroot](https://buildroot.org). It boots into a BusyBox system and opens the CyrOS menu. From there you launch games, and the CyrOS services tune the hardware on their own. They recognise when a game is running, forecast CPU load, watch the battery and temperature, and learn what each game needs. Then they set the CPU, GPU, power limit and screen to match.
+A small Linux image for handheld gaming devices, built with [Buildroot](https://buildroot.org). It boots straight into a graphical, controller-driven launcher. From there you launch games, and the CyrOS services tune the hardware on their own. They recognise when a game is running, forecast CPU load, watch the battery and temperature, and learn what each game needs. Then they set the CPU, GPU, power limit and screen to match.
 
 > **Status: prototype.** Everything below works and is covered by tests. It has been run under QEMU, which has no CPU frequency scaling, GPU or battery. That means the hardware control has only been tested against simulated `/sys` trees, and still needs testing on real handheld hardware.
 
@@ -75,7 +75,26 @@ TDP and brightness are left alone unless they are set in `cyros.conf`. RAPL powe
 
 ## Using it
 
-Logging in on the console opens `cyros-menu` (set `MENU_ON_LOGIN=no` in `cyros.conf` to land in a shell instead). The menu covers games, performance, device settings and power.
+The built-in display logs in automatically and opens **`cyros-ui`**, a graphical launcher that draws straight to the framebuffer. You drive it with any game controller or a keyboard:
+
+![The CyrOS launcher](docs/launcher.png)
+
+| Control | Controller | Keyboard |
+| --- | --- | --- |
+| Move | D-pad or left stick | Arrow keys |
+| Select | A | Enter, Space |
+| Back | B | Esc, Backspace |
+| Switch tab | L1 / R1 | Tab, Page Up / Page Down |
+| Games / Settings tab | Start / Select | Home |
+
+It has four tabs:
+
+- **Games**: your library with play time.
+- **Settings**: profile (auto or fixed), brightness and volume.
+- **System**: what CyrOS is doing and why, CPU now and forecast, temperature, battery, services.
+- **Power**: suspend, reboot, power off, exit to shell. Reboot and power off ask for confirmation.
+
+After `UI_DIM_SECONDS` without input the screen dims, and the first press wakes it. With `UI_SUSPEND_SECONDS` set, the device suspends after that long. The serial console gets the text menu `cyros-menu` instead. Set `MENU_ON_LOGIN=no` or `AUTOLOGIN=no` in `cyros.conf` to change either.
 
 Add games to [`/etc/cyros/library.conf`](board/cyros/overlay/etc/cyros/library.conf), one per line as `Name | command`:
 
@@ -84,13 +103,31 @@ SuperTuxKart | supertuxkart
 SNES - Chrono Trigger | retroarch -L /usr/lib/libretro/snes9x_libretro.so "/games/snes/Chrono Trigger.sfc"
 ```
 
-`cyros-launch` switches straight to the game's profile, records play time, and updates learned profiles when the game exits.
+Launching a game (from the launcher or with `cyros-launch`) switches straight to the game's profile, records play time, and updates learned profiles when the game exits. The launcher hands the screen and controllers to the game and takes them back afterwards.
+
+### Updates
+
+`make bundle` builds `output/cyros-update-<version>.tar`, which holds the CyrOS scripts, the launcher, a manifest and a checksum. On the device:
+
+```bash
+cyros-update install /path/to/cyros-update-0.4.0.tar      # or an http(s):// URL
+cyros-update install https://example.com/cyros-update-0.4.0.tar --sha256 <hash>
+cyros-update rollback                                      # back to the previous version
+cyros-update status
+```
+
+The payload checksum is verified before anything changes, and the replaced files are saved for rollback. Your `cyros.conf`, library, per-game profiles and current profile are never overwritten. The checksum inside a bundle only catches corruption. Pass `--sha256` with the hash printed by `make bundle` to check you got the bundle you meant to.
+
+### Battery care
+
+Set `CHARGE_LIMIT=80` in `cyros.conf`, or run `cyros-battery --limit 80`, to stop charging at 80 %. This greatly extends the life of a battery that spends its time on the charger, and needs a driver with `charge_control_end_threshold`. `cyros-battery` also reports battery health (capacity left versus design) and cycle count.
 
 ### Commands
 
 | Command | What it does |
 | --- | --- |
-| `cyros-menu` | Menu for everything below |
+| `cyros-ui` | Graphical launcher (starts on the built-in display) |
+| `cyros-menu` | Text menu for everything below |
 | `cyros-games` | Game library with play time |
 | `cyros-launch <number\|name>` | Start a game from the library |
 | `cyros-learn [--show]` | Learn per-game profiles from history, or list them |
@@ -98,7 +135,8 @@ SNES - Chrono Trigger | retroarch -L /usr/lib/libretro/snes9x_libretro.so "/game
 | `cyros-profile [performance\|balanced\|powersave\|auto]` | Show the profile, set one by hand (manual mode), or hand control back to CyrOS |
 | `cyros-applyprofile [profile]` | Apply a profile (default: the active one) to the hardware |
 | `cyros-classify [cpu%]` | Print the current workload class |
-| `cyros-battery` | Charge, state, power draw and time remaining |
+| `cyros-battery [--limit N\|off]` | Charge, state, power draw, time remaining, health; set a charge limit |
+| `cyros-update status\|install\|rollback` | Install update bundles, roll back |
 | `cyros-thermal` | Every thermal zone and cooling device |
 | `cyros-brightness [0-100\|up\|down]` | Screen brightness |
 | `cyros-volume [0-100\|up\|down\|mute\|unmute]` | Master volume (ALSA) |
@@ -114,12 +152,12 @@ Services can be controlled with `/etc/init.d/S99cyros start|stop|restart|status`
 
 | Path | Contents |
 | --- | --- |
-| `/etc/cyros/cyros.conf` | Thresholds, intervals, TDP and brightness per profile, menu on login |
+| `/etc/cyros/cyros.conf` | Thresholds, intervals, TDP and brightness per profile, charge limit, login, launcher dimming |
 | `/etc/cyros/library.conf` | Game library |
 | `/etc/cyros/game-profiles.conf` | Your per-game profiles (override learned ones) |
 | `/etc/cyros/games.conf` | Process names treated as games |
 | `/etc/cyros/default_profile`, `/etc/cyros/mode` | Active profile and `auto`/`manual` (persist) |
-| `/var/lib/cyros/` | `learned-profiles`, `playtime`, `benchmark.log` (persist) |
+| `/var/lib/cyros/` | `learned-profiles`, `playtime`, `benchmark.log`, `update/` rollback data (persist) |
 | `/run/cyros/` | Live state: recommendation, reason, class, cpu, predicted, battery, temp, applied, pid files |
 | `/var/log/cyros/` | `telemetry.log`, `decisions.csv`, `profile.log`, `cyros.log` (RAM-backed) |
 
@@ -130,17 +168,21 @@ git clone --recursive https://github.com/beastb728/cyros.git
 cd cyros
 make          # configures Buildroot with board/cyros/configs/cyros_defconfig and builds
 make run      # boots the image in QEMU in this terminal
+make bundle   # builds an update bundle for cyros-update
 ```
 
-`make` fetches Buildroot (pinned at commit `aed60cb`) if the submodule is missing. The first build downloads and compiles a toolchain, kernel and root filesystem, which takes a while. Log in as `root`. In QEMU, `modprobe test_power` adds a fake battery so you can try the battery logic.
+The repository is a [Buildroot external tree](https://buildroot.org/downloads/manual/manual.html#outside-br-custom) (`external.desc`, `Config.in`, `external.mk`), and the top-level Makefile passes `BR2_EXTERNAL` for you. The launcher's source is in [`src/ui`](src/ui) and is built by the `cyros-ui` package in [`package/cyros-ui`](package/cyros-ui).
+
+`make` fetches Buildroot (pinned at commit `aed60cb`) if the submodule is missing. The first build downloads and compiles a toolchain, kernel and root filesystem, which takes a while. `make run` uses the serial console (log in as `root`). To see the launcher, run `buildroot/output/images/start-qemu.sh` without `--serial-only`. In QEMU, `modprobe test_power` adds a fake battery so you can try the battery logic.
 
 Other targets: `make menuconfig`, `make linux-menuconfig`, `make savedefconfig` (writes your changes back to `cyros_defconfig`), `make clean`.
 
-The image includes ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
+The image includes the launcher, ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
 
 - every cpufreq governor, plus the intel_pstate, amd-pstate and acpi-cpufreq drivers
 - thermal sensors (k10temp, coretemp), RAPL power capping and backlight support
 - suspend to RAM and ACPI battery support
+- a framebuffer (`/dev/fb0`) on top of the DRM driver for the launcher
 - controller drivers: Xbox, PlayStation, Nintendo, Steam and generic HID, with rumble and uinput
 - HDA and USB audio
 - the Wi-Fi stack with iwlwifi, rtw88, rtw89 and ath11k drivers
@@ -153,19 +195,21 @@ Wi-Fi firmware is device-specific and not included. Add the matching `BR2_PACKAG
 make test
 ```
 
-[`tests/run.sh`](tests/run.sh) runs every script on the host against fake `/proc`, `/sys` and `/etc` trees. It has 139 tests covering:
+[`tests/run.sh`](tests/run.sh) builds the launcher for the host and runs every script against fake `/proc`, `/sys` and `/etc` trees. The launcher has a `--render` mode that draws a frame to a PPM file and prints the commands it would run, so its navigation is tested too. There are 192 tests covering:
 
 - CPU accounting, battery and thermal parsing, the forecast and the decision policy
 - configuration overrides, game detection, per-game and learned profiles
 - governor, GPU, TDP and backlight control
 - hysteresis, manual mode, the launcher and play time, the watchdog
-- the input, power, Wi-Fi and reporting tools
+- the input, power, Wi-Fi and reporting tools, and the charge limit
+- launcher navigation, actions and rendering
+- update bundles: install, checksum and hash refusal, keeping user config, rollback
 
 Set `TEST_SHELL="busybox sh"` to run the scripts under the same shell as the target. `make lint` runs shellcheck.
 
 ## Roadmap
 
 - Test on real handheld hardware, and add board configs for ARM handhelds
-- A graphical, controller-driven launcher
 - AMD TDP control
-- Over-the-air updates with A/B root filesystems
+- Signed updates, and A/B root filesystems for full-image updates
+- Box art and game metadata in the launcher
