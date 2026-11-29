@@ -18,6 +18,9 @@ start() {
             echo "FAIL"
         fi
     done
+    # Apply the battery charge limit from cyros.conf, if one is set.
+    . /etc/cyros/cyros.conf 2>/dev/null
+    [ -n "$CHARGE_LIMIT" ] && /usr/bin/cyros-battery --limit >/dev/null 2>&1
     logger -t cyros "services started" 2>/dev/null
     echo "[CyrOS] Initialization complete"
 }

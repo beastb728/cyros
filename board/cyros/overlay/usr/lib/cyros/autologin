@@ -1,0 +1,9 @@
+#!/bin/sh
+# Login program for the built-in display: log in as root without a
+# prompt unless AUTOLOGIN=no in /etc/cyros/cyros.conf.
+AUTOLOGIN=yes
+[ -r /etc/cyros/cyros.conf ] && . /etc/cyros/cyros.conf
+if [ "$AUTOLOGIN" = yes ]; then
+    exec /bin/login -f root
+fi
+exec /bin/login
