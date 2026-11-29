@@ -1,29 +1,43 @@
 #!/bin/sh
+#
+# cyros-profile                      show the active profile and mode
+# cyros-profile performance|balanced|powersave
+#                                    set a profile by hand (manual mode)
+# cyros-profile auto                 hand control back to the decision engine
 
-PROFILE_FILE="/etc/cyros/default_profile"
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
-if [ $# -eq 0 ]
-then
-    if [ -f "$PROFILE_FILE" ]
-    then
-        echo "Current Profile: $(cat $PROFILE_FILE)"
-    else
-        echo "Current Profile: balanced"
-    fi
+usage() {
+    echo "Usage:"
+    echo "  cyros-profile                 show the active profile"
+    echo "  cyros-profile performance     set a profile and switch to manual mode"
+    echo "  cyros-profile balanced"
+    echo "  cyros-profile powersave"
+    echo "  cyros-profile auto            let CyrOS choose the profile again"
+}
 
+if [ $# -eq 0 ]; then
+    echo "Current Profile: $(cyros_profile)"
+    echo "Mode: $(cyros_mode)"
     exit 0
 fi
 
 case "$1" in
     performance|balanced|powersave)
-        echo "$1" > "$PROFILE_FILE"
-        echo "Profile set to: $1"
+        cyros_write "$CYROS_ETC/mode" manual
+        cyros_write "$CYROS_ETC/default_profile" "$1"
+        echo "Profile set to: $1 (manual mode; 'cyros-profile auto' to undo)"
+        cyros-applyprofile "$1"
+        ;;
+    auto)
+        cyros_write "$CYROS_ETC/mode" auto
+        echo "Automatic profile selection enabled"
+        ;;
+    -h|--help)
+        usage
         ;;
     *)
-        echo "Usage:"
-        echo "  cyros-profile performance"
-        echo "  cyros-profile balanced"
-        echo "  cyros-profile powersave"
+        usage
         exit 1
         ;;
 esac

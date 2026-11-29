@@ -1,0 +1,21 @@
+# CyrOS kernel additions on top of the QEMU x86_64 config.
+
+# Every governor cyros-applyprofile can choose from
+CONFIG_CPU_FREQ_STAT=y
+CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
+CONFIG_CPU_FREQ_GOV_POWERSAVE=y
+CONFIG_CPU_FREQ_GOV_USERSPACE=y
+CONFIG_CPU_FREQ_GOV_ONDEMAND=y
+CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
+
+# Frequency scaling drivers for real x86 hardware
+CONFIG_X86_INTEL_PSTATE=y
+CONFIG_X86_AMD_PSTATE=y
+CONFIG_X86_ACPI_CPUFREQ=y
+
+# Batteries: ACPI for x86 handhelds, plus a fake battery module
+# (modprobe test_power) to exercise the battery logic under QEMU.
+CONFIG_ACPI_BATTERY=y
+CONFIG_ACPI_AC=y
+CONFIG_TEST_POWER=m
