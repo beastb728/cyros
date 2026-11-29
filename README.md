@@ -1,87 +1,127 @@
 # CyrOS
 
-A small Linux image for handheld gaming devices, built with [Buildroot](https://buildroot.org). It boots into a BusyBox system with a set of CyrOS services that watch the machine, recognise when a game is running, forecast CPU load and switch the CPU's power profile on their own.
+A small Linux image for handheld gaming devices, built with [Buildroot](https://buildroot.org). It boots into a BusyBox system and opens the CyrOS menu. From there you launch games, and the CyrOS services tune the hardware on their own. They recognise when a game is running, forecast CPU load, watch the battery and temperature, and learn what each game needs. Then they set the CPU, GPU, power limit and screen to match.
 
-> **Status: prototype.** Telemetry, workload classification, load forecasting, battery-aware decisions and applying profiles to the CPU frequency governor all work and are covered by tests. It has been run under QEMU, which has no CPU frequency scaling, so profile switching on real handheld hardware is still untested.
+> **Status: prototype.** Everything below works and is covered by tests. It has been run under QEMU, which has no CPU frequency scaling, GPU or battery. That means the hardware control has only been tested against simulated `/sys` trees, and still needs testing on real handheld hardware.
 
 ## What's in it
 
-Everything CyrOS adds lives in a Buildroot root filesystem overlay at [`board/cyros/overlay`](board/cyros/overlay). At boot, `/etc/init.d/S99cyros` starts three background services:
+Everything CyrOS adds lives in a Buildroot root filesystem overlay at [`board/cyros/overlay`](board/cyros/overlay). At boot, `/etc/init.d/S99cyros` starts four background services:
 
 | Service | What it does |
 | --- | --- |
-| `cyros-telemetryd` | Every 5 s, logs CPU, load, memory, process count, battery and profile to `/var/log/cyros/telemetry.log` (rotated at 512 KB) |
-| `cyros-decisiond` | Every 10 s, measures CPU use, classifies the workload, forecasts load, reads the battery and recommends a profile. Keeps a CSV history in `/var/log/cyros/decisions.csv` |
-| `cyros-autoprofiled` | Every 5 s, adopts the recommendation once it has held for two checks in a row (critical battery is adopted at once) and applies it to the hardware. Does nothing in manual mode |
+| `cyros-telemetryd` | Every 5 s, logs CPU, load, memory, process count, battery, temperature and profile to `/var/log/cyros/telemetry.log` (rotated at 512 KB) |
+| `cyros-decisiond` | Every 10 s, measures CPU use, classifies the workload, forecasts load, reads battery and temperature and recommends a profile. Keeps a CSV history in `/var/log/cyros/decisions.csv` and runs `cyros-learn` every 10 minutes |
+| `cyros-autoprofiled` | Every 5 s, adopts the recommendation once it has held for two checks in a row (critical battery or temperature at once) and applies it to the hardware. Does nothing in manual mode |
+| `cyros-watchdogd` | Every 15 s, restarts any service that has died. It gives up on a service that crashes 5 times in 10 minutes |
 
 ```
-/proc/stat, /proc/meminfo ─┐
-/proc/<pid>/comm ──────────┼─> cyros-decisiond ──> /run/cyros/recommendation
-/sys/class/power_supply ───┘    classify · forecast · decide        │
-                                                                    ▼
-          /sys/devices/system/cpu/cpufreq <── cyros-applyprofile <── cyros-autoprofiled
-                                                                    │
-                                                    /etc/cyros/default_profile
+/proc/stat, /proc/meminfo ──┐
+/proc/<pid>/comm, launcher ─┤
+/sys/class/power_supply ────┼─> cyros-decisiond ──> /run/cyros/recommendation
+/sys/class/thermal ─────────┤    classify · forecast · decide        │
+game-profiles, learned ─────┘                                        ▼
+                                                             cyros-autoprofiled
+                                                                     │
+   cpufreq · amdgpu/i915 · RAPL · backlight <── cyros-applyprofile <─┘
 ```
 
 ### How a profile is chosen
 
-1. **Workload class** (`cyros-classify`): `gaming` if any running process matches [`/etc/cyros/games.conf`](board/cyros/overlay/etc/cyros/games.conf) (emulators, native games, `*.exe` under Wine/Proton); `heavy` at ≥ 70 % CPU or under 50 MB free memory; `interactive` at ≥ 15 % CPU; otherwise `idle`.
+1. **Workload class** (`cyros-classify`): `gaming` if a game started with `cyros-launch` is running, or any process matches [`/etc/cyros/games.conf`](board/cyros/overlay/etc/cyros/games.conf) (emulators, native games, `*.exe` under Wine/Proton). Otherwise `heavy` at ≥ 70 % CPU or under 50 MB free memory, `interactive` at ≥ 15 % CPU, and `idle` below that.
 2. **Forecast**: CPU use is fed into a Holt double-exponential smoothing model, which tracks level and trend, and the load is projected two intervals (about 20 s) ahead. Rising load moves the profile up before it peaks, and falling load lets it settle.
-3. **Policy**, first match wins:
+3. **Per-game profile**: if the game has an entry in [`/etc/cyros/game-profiles.conf`](board/cyros/overlay/etc/cyros/game-profiles.conf), that is used. Otherwise CyrOS uses the profile `cyros-learn` worked out from play history (see below).
+4. **Policy**, first match wins:
 
 | Condition | Profile |
 | --- | --- |
 | On battery at ≤ 15 % | `powersave` |
-| Gaming, on battery at ≤ 30 % | `balanced` |
-| Gaming | `performance` |
+| Hottest sensor ≥ 90 °C | `powersave` |
+| Gaming | the game's own profile, else `performance`. `performance` drops to `balanced` on battery at ≤ 30 % |
 | Heavy, or forecast ≥ 70 % | `performance` |
 | Idle and forecast < 10 % | `powersave` |
 | On battery at ≤ 30 % and forecast < 40 % | `powersave` |
 | Otherwise | `balanced` |
 
+After that, if the hottest sensor is at 80 °C or more, `performance` is lowered to `balanced`. All thresholds are set in [`/etc/cyros/cyros.conf`](board/cyros/overlay/etc/cyros/cyros.conf).
+
+### Learning per-game profiles
+
+`cyros-learn` reads the decision history and, for every game with at least 5 minutes of samples, looks at its 90th-percentile CPU use:
+
+| p90 CPU | Learned profile | Typical game |
+| --- | --- | --- |
+| ≥ 70 % | `performance` | Demanding 3D games |
+| ≥ 35 % | `balanced` | 3D emulation, lighter native games |
+| lower | `powersave` | 2D and retro emulation |
+
+Light games then stop running the hardware at full power and use less battery. Results persist in `/var/lib/cyros/learned-profiles`, and `cyros-learn --show` lists them. It runs every 10 minutes and whenever a game launched from the library exits.
+
 ### What a profile does to the hardware
 
-`cyros-applyprofile` writes to every policy under `/sys/devices/system/cpu/cpufreq`. For each policy it picks the first governor in the list below that the driver offers:
+`cyros-applyprofile` adjusts whatever hardware is present:
 
-| Profile | Governor preference | Clock ceiling | EPP hint (intel/amd-pstate) |
+| | `performance` | `balanced` | `powersave` |
 | --- | --- | --- | --- |
-| `performance` | performance, schedutil, ondemand | 100 % | `performance` |
-| `balanced` | schedutil, ondemand, conservative, powersave | 100 % | `balance_performance` |
-| `powersave` | powersave, conservative, schedutil, ondemand | 60 % | `power` |
+| CPU governor (first one the driver offers) | performance, schedutil, ondemand | schedutil, ondemand, conservative, powersave | powersave, conservative, schedutil, ondemand |
+| CPU clock ceiling | 100 % | 100 % | 60 % (`POWERSAVE_FREQ_CAP`) |
+| EPP hint (intel/amd-pstate) | `performance` | `balance_performance` | `power` |
+| AMD GPU (`power_dpm_force_performance_level`) | `high` | `auto` | `low` |
+| Intel GPU max clock | 100 % | 100 % | 60 % of range |
+| Package power limit (RAPL) | `TDP_PERFORMANCE` | `TDP_BALANCED` | `TDP_POWERSAVE` |
+| Screen brightness | `BACKLIGHT_PERFORMANCE` | `BACKLIGHT_BALANCED` | `BACKLIGHT_POWERSAVE` |
 
-On machines without cpufreq (QEMU, for example), the profile is recorded and nothing is written.
+TDP and brightness are left alone unless they are set in `cyros.conf`. RAPL power limits work on Intel. On AMD handhelds the TDP is usually set with a tool such as ryzenadj, which is not included.
+
+## Using it
+
+Logging in on the console opens `cyros-menu` (set `MENU_ON_LOGIN=no` in `cyros.conf` to land in a shell instead). The menu covers games, performance, device settings and power.
+
+Add games to [`/etc/cyros/library.conf`](board/cyros/overlay/etc/cyros/library.conf), one per line as `Name | command`:
+
+```
+SuperTuxKart | supertuxkart
+SNES - Chrono Trigger | retroarch -L /usr/lib/libretro/snes9x_libretro.so "/games/snes/Chrono Trigger.sfc"
+```
+
+`cyros-launch` switches straight to the game's profile, records play time, and updates learned profiles when the game exits.
 
 ### Commands
 
 | Command | What it does |
 | --- | --- |
-| `cyros-menu` | Numbered menu for the tools below |
-| `cyros-status` | Profile and mode, governor, recommendation and why, workload, CPU now and forecast, battery, service state |
-| `cyros-profile` | Show the profile and mode |
-| `cyros-profile performance\|balanced\|powersave` | Set a profile by hand. This switches to manual mode so the services leave it alone |
-| `cyros-profile auto` | Hand control back to CyrOS |
-| `cyros-applyprofile [profile]` | Apply a profile (default: the active one) to the CPU |
+| `cyros-menu` | Menu for everything below |
+| `cyros-games` | Game library with play time |
+| `cyros-launch <number\|name>` | Start a game from the library |
+| `cyros-learn [--show]` | Learn per-game profiles from history, or list them |
+| `cyros-status` | Profile and mode, governor, recommendation and why, workload, CPU now and forecast, temperature, battery, service state |
+| `cyros-profile [performance\|balanced\|powersave\|auto]` | Show the profile, set one by hand (manual mode), or hand control back to CyrOS |
+| `cyros-applyprofile [profile]` | Apply a profile (default: the active one) to the hardware |
 | `cyros-classify [cpu%]` | Print the current workload class |
 | `cyros-battery` | Charge, state, power draw and time remaining |
-| `cyros-info` | Version, kernel, architecture, uptime |
-| `cyros-health` | Memory use, load average, process count |
-| `cyros-benchmark` | CPU loop and storage write test; prints a score and logs it to `/var/lib/cyros/benchmark.log` |
-| `cyros-scores` | Benchmark history |
-| `cyros-telemetry` | One detailed system snapshot |
+| `cyros-thermal` | Every thermal zone and cooling device |
+| `cyros-brightness [0-100\|up\|down]` | Screen brightness |
+| `cyros-volume [0-100\|up\|down\|mute\|unmute]` | Master volume (ALSA) |
+| `cyros-input` | Connected controllers, keyboards and mice |
+| `cyros-wifi status\|scan\|connect SSID [PASS]\|forget SSID\|off` | Wi-Fi, through wpa_supplicant |
+| `cyros-power status\|suspend\|reboot\|poweroff` | Power control. The profile is re-applied after resume |
+| `cyros-benchmark` / `cyros-scores` | CPU and storage benchmark, and its history |
+| `cyros-info` / `cyros-health` / `cyros-telemetry` | System info, memory and load, one detailed snapshot |
 
-Services can be controlled with `/etc/init.d/S99cyros start|stop|restart|status`.
+Services can be controlled with `/etc/init.d/S99cyros start|stop|restart|status`. Events (profile switches, launches, learned profiles, watchdog restarts) go to `/var/log/cyros/cyros.log` and to syslog (`/var/log/messages`) under the tag `cyros`.
 
 ### Files
 
 | Path | Contents |
 | --- | --- |
-| `/etc/cyros/default_profile` | Active profile (persists across reboots) |
-| `/etc/cyros/mode` | `auto` or `manual` |
-| `/etc/cyros/games.conf` | Process names treated as games. Add your own |
-| `/run/cyros/` | Live state: recommendation, reason, class, cpu, predicted, battery, applied, pid files |
-| `/var/log/cyros/` | `telemetry.log`, `decisions.csv`, `profile.log` (RAM-backed) |
-| `/var/lib/cyros/benchmark.log` | Benchmark history (persists) |
+| `/etc/cyros/cyros.conf` | Thresholds, intervals, TDP and brightness per profile, menu on login |
+| `/etc/cyros/library.conf` | Game library |
+| `/etc/cyros/game-profiles.conf` | Your per-game profiles (override learned ones) |
+| `/etc/cyros/games.conf` | Process names treated as games |
+| `/etc/cyros/default_profile`, `/etc/cyros/mode` | Active profile and `auto`/`manual` (persist) |
+| `/var/lib/cyros/` | `learned-profiles`, `playtime`, `benchmark.log` (persist) |
+| `/run/cyros/` | Live state: recommendation, reason, class, cpu, predicted, battery, temp, applied, pid files |
+| `/var/log/cyros/` | `telemetry.log`, `decisions.csv`, `profile.log`, `cyros.log` (RAM-backed) |
 
 ## Build
 
@@ -92,11 +132,20 @@ make          # configures Buildroot with board/cyros/configs/cyros_defconfig an
 make run      # boots the image in QEMU in this terminal
 ```
 
-`make` fetches Buildroot (pinned at commit `aed60cb`) if the submodule is missing. The first build downloads and compiles a toolchain, kernel and root filesystem, which takes a while. Log in as `root` and run `cyros-menu`. To try the battery logic in QEMU, run `modprobe test_power` to add a fake battery.
+`make` fetches Buildroot (pinned at commit `aed60cb`) if the submodule is missing. The first build downloads and compiles a toolchain, kernel and root filesystem, which takes a while. Log in as `root`. In QEMU, `modprobe test_power` adds a fake battery so you can try the battery logic.
 
 Other targets: `make menuconfig`, `make linux-menuconfig`, `make savedefconfig` (writes your changes back to `cyros_defconfig`), `make clean`.
 
-The kernel uses Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which enables every cpufreq governor, the intel_pstate, amd-pstate and acpi-cpufreq drivers, and ACPI battery support.
+The image includes ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
+
+- every cpufreq governor, plus the intel_pstate, amd-pstate and acpi-cpufreq drivers
+- thermal sensors (k10temp, coretemp), RAPL power capping and backlight support
+- suspend to RAM and ACPI battery support
+- controller drivers: Xbox, PlayStation, Nintendo, Steam and generic HID, with rumble and uinput
+- HDA and USB audio
+- the Wi-Fi stack with iwlwifi, rtw88, rtw89 and ath11k drivers
+
+Wi-Fi firmware is device-specific and not included. Add the matching `BR2_PACKAGE_LINUX_FIRMWARE_*` option for your device.
 
 ## Tests
 
@@ -104,11 +153,19 @@ The kernel uses Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment
 make test
 ```
 
-[`tests/run.sh`](tests/run.sh) runs every script on the host against fake `/proc`, `/sys` and `/etc` trees: CPU accounting, battery parsing, the forecast, the decision policy, game detection, governor selection and fallbacks, hysteresis, manual mode and the reporting tools. Set `TEST_SHELL="busybox sh"` to run the scripts under the same shell as the target. `make lint` runs shellcheck.
+[`tests/run.sh`](tests/run.sh) runs every script on the host against fake `/proc`, `/sys` and `/etc` trees. It has 139 tests covering:
+
+- CPU accounting, battery and thermal parsing, the forecast and the decision policy
+- configuration overrides, game detection, per-game and learned profiles
+- governor, GPU, TDP and backlight control
+- hysteresis, manual mode, the launcher and play time, the watchdog
+- the input, power, Wi-Fi and reporting tools
+
+Set `TEST_SHELL="busybox sh"` to run the scripts under the same shell as the target. `make lint` runs shellcheck.
 
 ## Roadmap
 
 - Test on real handheld hardware, and add board configs for ARM handhelds
-- GPU frequency and TDP control (amdgpu `power_dpm_force_performance_level`, RAPL)
-- Learn per-game profiles from the decision history
-- Thermal awareness from `/sys/class/thermal`
+- A graphical, controller-driven launcher
+- AMD TDP control
+- Over-the-air updates with A/B root filesystems

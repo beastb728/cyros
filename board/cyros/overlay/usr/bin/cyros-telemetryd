@@ -8,7 +8,7 @@
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
-INTERVAL="${CYROS_TELEMETRY_INTERVAL:-5}"
+INTERVAL="${CYROS_TELEMETRY_INTERVAL:-$TELEMETRY_INTERVAL}"
 LOG="$CYROS_LOG/telemetry.log"
 
 cyros_init_dirs
@@ -25,6 +25,7 @@ snapshot() {
         echo "Memory Available: $(cyros_mem_available_kb) kB"
         echo "Process Count: $(ls -d "$CYROS_PROC"/[0-9]* 2>/dev/null | wc -l)"
         echo "Battery: $(cyros_battery)"
+        echo "Temperature: $(cyros_temp) C"
         echo "Profile: $(cyros_profile) ($(cyros_mode))"
         echo
     } >> "$LOG"

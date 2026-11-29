@@ -2,16 +2,18 @@
 #
 # cyros-decisiond [--once]
 #
-# Decision engine. Every CYROS_DECISION_INTERVAL seconds (default 10) it
-# measures CPU use, classifies the workload, forecasts load from history,
-# reads the battery and recommends a profile. Results go to /run/cyros
-# (recommendation, reason, class, cpu, predicted) and a CSV history in
-# /var/log/cyros/decisions.csv.
+# Decision engine. Every DECISION_INTERVAL seconds it measures CPU use,
+# classifies the workload, forecasts load from history, reads the battery
+# and temperature and recommends a profile. Results go to /run/cyros
+# (recommendation, reason, class, cpu, predicted, battery, temp) and a CSV
+# history in /var/log/cyros/decisions.csv. Every 60 decisions it runs
+# cyros-learn so per-game profiles follow play history.
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
-INTERVAL="${CYROS_DECISION_INTERVAL:-10}"
+INTERVAL="${CYROS_DECISION_INTERVAL:-$DECISION_INTERVAL}"
 HISTORY="$CYROS_LOG/decisions.csv"
+HEADER="time,cpu,predicted,load,mem_avail_kb,battery,battery_status,temp_c,class,game,recommendation,reason"
 
 cyros_init_dirs
 
@@ -24,7 +26,8 @@ decide_once() {
     set -- $(cyros_battery)
     BAT_CAP=$1
     BAT_STATUS=$2
-    set -- $(cyros_decide "$CLASS" "$PREDICTED" "$BAT_CAP" "$BAT_STATUS")
+    TEMP=$(cyros_temp)
+    set -- $(cyros_decide "$CLASS" "$PREDICTED" "$BAT_CAP" "$BAT_STATUS" "$TEMP" "$GAME")
     RECOMMENDATION=$1
     REASON=$2
 
@@ -32,17 +35,21 @@ decide_once() {
     cyros_write "$CYROS_RUN/predicted" "$PREDICTED"
     cyros_write "$CYROS_RUN/class" "$CLASS $GAME"
     cyros_write "$CYROS_RUN/battery" "$BAT_CAP $BAT_STATUS"
+    cyros_write "$CYROS_RUN/temp" "$TEMP"
     cyros_write "$CYROS_RUN/reason" "$REASON"
     cyros_write "$CYROS_RUN/recommendation" "$RECOMMENDATION"
 
     cyros_rotate "$HISTORY" 262144
-    [ -f "$HISTORY" ] || echo "time,cpu,predicted,load,mem_avail_kb,battery,battery_status,class,game,recommendation,reason" > "$HISTORY"
-    echo "$(date +%s),$CPU,$PREDICTED,$(cyros_loadavg),$(cyros_mem_available_kb),$BAT_CAP,$BAT_STATUS,$CLASS,$GAME,$RECOMMENDATION,$REASON" >> "$HISTORY"
+    # Start a new file if the format changed (older CyrOS versions).
+    if [ "$(head -1 "$HISTORY" 2>/dev/null)" != "$HEADER" ]; then
+        echo "$HEADER" > "$HISTORY"
+    fi
+    echo "$(date +%s),$CPU,$PREDICTED,$(cyros_loadavg),$(cyros_mem_available_kb),$BAT_CAP,$BAT_STATUS,$TEMP,$CLASS,$GAME,$RECOMMENDATION,$REASON" >> "$HISTORY"
 }
 
 if [ "$1" = "--once" ]; then
     decide_once
-    echo "$RECOMMENDATION ($REASON): class=$CLASS cpu=${CPU}% predicted=${PREDICTED}% battery=$BAT_CAP/$BAT_STATUS"
+    echo "$RECOMMENDATION ($REASON): class=$CLASS game=$GAME cpu=${CPU}% predicted=${PREDICTED}% battery=$BAT_CAP/$BAT_STATUS temp=$TEMP"
     exit 0
 fi
 
@@ -50,8 +57,13 @@ fi
 cyros_cpu_percent >/dev/null
 sleep 1
 
+COUNT=0
 while true
 do
     decide_once
+    COUNT=$((COUNT + 1))
+    if [ $((COUNT % 60)) -eq 0 ]; then
+        cyros-learn >/dev/null 2>&1
+    fi
     sleep "$INTERVAL"
 done

@@ -1,0 +1,37 @@
+#!/bin/sh
+#
+# cyros-input: list game controllers and other input devices.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+DEVICES="$CYROS_PROC/bus/input/devices"
+echo "===== CyrOS Input Devices ====="
+[ -r "$DEVICES" ] || { echo "No input devices"; exit 0; }
+
+{ cat "$DEVICES"; echo; } | awk '
+    /^N: Name=/ { name = substr($0, 10); gsub(/"/, "", name) }
+    /^H: Handlers=/ { handlers = substr($0, 13) }
+    /^B: KEY=/ { keywords = split(substr($0, 8), _k, " ") }
+    /^B: LED=/ { led = 1 }
+    /^B: REL=/ { rel = 1 }
+    /^B: ABS=/ { abs = 1 }
+    /^$/ {
+        if (name != "") {
+            lname = tolower(name)
+            kind = "other"
+            if (handlers ~ /(^| )js[0-9]/ ||
+                (abs && lname ~ /pad|controller|joystick|joy-con|xbox|dualsense|dualshock|playstation|steam deck/))
+                kind = "controller"
+            else if (lname ~ /touchscreen/ || (abs && lname ~ /touch/)) kind = "touch"
+            else if (rel) kind = "mouse"
+            else if (led || (handlers ~ /kbd/ && keywords >= 4)) kind = "keyboard"
+            else if (handlers ~ /kbd/) kind = "button"
+            dev = ""
+            n = split(handlers, h, " ")
+            for (i = 1; i <= n; i++) if (h[i] ~ /^(event|js)[0-9]/) dev = dev " /dev/input/" h[i]
+            printf "%-11s %-40s%s\n", kind, name, dev
+            if (kind == "controller") pads++
+        }
+        name = ""; handlers = ""; keywords = 0; led = 0; rel = 0; abs = 0
+    }
+    END { printf "\n%d controller(s) connected\n", pads }'

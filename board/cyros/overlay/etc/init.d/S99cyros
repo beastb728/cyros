@@ -2,12 +2,14 @@
 #
 # Start/stop the CyrOS services.
 
-DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled"
+DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-watchdogd"
 RUN=/run/cyros
 
 start() {
     echo "[CyrOS] System initialization started"
-    mkdir -p "$RUN" /var/lib/cyros /var/log/cyros
+    mkdir -p /run/cyros /var/lib/cyros /var/log/cyros
+    # Clear the watchdog's crash bookkeeping from the previous run.
+    rm -f /run/cyros/*.disabled /run/cyros/*.restarts
     for D in $DAEMONS; do
         printf '[CyrOS] Starting %s: ' "$D"
         if start-stop-daemon -S -q -b -m -p "$RUN/$D.pid" -x "/usr/bin/$D"; then
@@ -16,11 +18,13 @@ start() {
             echo "FAIL"
         fi
     done
+    logger -t cyros "services started" 2>/dev/null
     echo "[CyrOS] Initialization complete"
 }
 
 stop() {
-    for D in $DAEMONS; do
+    # Stop the watchdog first so it does not restart the others.
+    for D in cyros-watchdogd cyros-autoprofiled cyros-decisiond cyros-telemetryd; do
         printf '[CyrOS] Stopping %s: ' "$D"
         # The daemons are shell scripts, so match on the pid file only.
         if start-stop-daemon -K -q -p "$RUN/$D.pid"; then
@@ -28,7 +32,7 @@ stop() {
         else
             echo "FAIL"
         fi
-        rm -f "$RUN/$D.pid"
+        rm -f "/run/cyros/$D.pid"
     done
 }
 
