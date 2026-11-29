@@ -1,0 +1,25 @@
+#!/bin/sh
+#
+# cyros-thermal: temperatures of every thermal zone and cooling device.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+echo "===== CyrOS Thermal ====="
+FOUND=0
+for Z in "$CYROS_SYS"/class/thermal/thermal_zone*; do
+    [ -r "$Z/temp" ] || continue
+    FOUND=1
+    T=$(cyros_read "$Z/temp" 0)
+    printf '%-16s %-20s %3d.%d C\n' "$(basename "$Z")" "$(cyros_read "$Z/type" ?)" $((T / 1000)) $(( (T % 1000) / 100 ))
+done
+if [ "$FOUND" -eq 0 ]; then
+    echo "No thermal sensors found"
+    exit 0
+fi
+for C in "$CYROS_SYS"/class/thermal/cooling_device*; do
+    [ -r "$C/cur_state" ] || continue
+    printf '%-16s %-20s state %s/%s\n' "$(basename "$C")" "$(cyros_read "$C/type" ?)" \
+        "$(cyros_read "$C/cur_state" 0)" "$(cyros_read "$C/max_state" 0)"
+done
+echo
+echo "Hottest: $(cyros_temp) C (hot at $THERMAL_HOT C, critical at $THERMAL_CRITICAL C)"

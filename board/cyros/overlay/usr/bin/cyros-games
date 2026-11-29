@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# cyros-games: list the game library with play time.
+#
+# The library is /etc/cyros/library.conf; play time is kept in
+# /var/lib/cyros/playtime by cyros-launch.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+LIBRARY="$CYROS_ETC/library.conf"
+PLAYTIME="$CYROS_LIB/playtime"
+
+echo "===== CyrOS Games ====="
+if ! grep -q -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$LIBRARY" 2>/dev/null; then
+    echo "The library is empty. Add games to $LIBRARY as \"Name | command\"."
+    exit 0
+fi
+
+grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$LIBRARY" |
+awk -F'|' -v pt="$PLAYTIME" '
+    BEGIN {
+        while ((getline line < pt) > 0) {
+            split(line, f, "\t"); secs[f[1]] = f[2]; sess[f[1]] = f[3]; last[f[1]] = f[4]
+        }
+    }
+    {
+        name = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+        s = secs[name] + 0
+        if (s > 0)
+            played = sprintf("%dh %02dm, %d sessions, last %s", s / 3600, (s % 3600) / 60, sess[name], last[name])
+        else
+            played = "never played"
+        printf "%2d. %-28s %s\n", NR, name, played
+    }'

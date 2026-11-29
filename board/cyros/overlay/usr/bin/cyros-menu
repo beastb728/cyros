@@ -2,38 +2,94 @@
 #
 # cyros-menu: numbered front end for the CyrOS tools.
 
+pause() {
+    printf "\nPress Enter to continue"
+    read -r _ || exit 0
+}
+
+ask() {
+    printf "%s" "$1"
+    read -r REPLY || exit 0
+}
+
 while true
 do
     echo
-    echo "===== CyrOS ====="
-    echo "1. System Info"
-    echo "2. Health"
-    echo "3. System Status"
-    echo "4. Battery"
-    echo "5. Workload"
-    echo "6. Benchmark"
-    echo "7. Benchmark History"
-    echo "8. Current Profile"
-    echo "9. Set Profile"
-    echo "0. Exit"
-    printf "> "
+    echo "=========== CyrOS ==========="
+    echo " Games"
+    echo "   1. Play a game"
+    echo "   2. Learned game profiles"
+    echo " Performance"
+    echo "   3. Status"
+    echo "   4. Set profile"
+    echo "   5. Benchmark"
+    echo "   6. Benchmark history"
+    echo " Device"
+    echo "   7. Battery and power"
+    echo "   8. Temperatures"
+    echo "   9. Brightness"
+    echo "  10. Volume"
+    echo "  11. Controllers"
+    echo "  12. Wi-Fi"
+    echo " System"
+    echo "  13. System info"
+    echo "  14. Health"
+    echo "  15. Recent events"
+    echo "  16. Suspend"
+    echo "  17. Reboot"
+    echo "  18. Power off"
+    echo "   0. Exit to shell"
+    ask "> "
 
-    read -r CHOICE || exit 0
-
-    case $CHOICE in
-        1) cyros-info ;;
-        2) cyros-health ;;
-        3) cyros-status ;;
-        4) cyros-battery ;;
-        5) cyros-classify ;;
-        6) cyros-benchmark ;;
-        7) cyros-scores ;;
-        8) cyros-profile ;;
-        9)
-            printf "Profile (performance/balanced/powersave/auto): "
-            read -r P && cyros-profile "$P"
+    case $REPLY in
+        1)
+            cyros-games
+            ask "Game number (Enter to cancel): "
+            [ -n "$REPLY" ] && cyros-launch "$REPLY"
             ;;
+        2) cyros-learn --show ;;
+        3) cyros-status ;;
+        4)
+            cyros-profile
+            ask "Profile (performance/balanced/powersave/auto): "
+            [ -n "$REPLY" ] && cyros-profile "$REPLY"
+            ;;
+        5) cyros-benchmark ;;
+        6) cyros-scores ;;
+        7) cyros-battery; echo; cyros-power status ;;
+        8) cyros-thermal ;;
+        9)
+            cyros-brightness
+            ask "Brightness 0-100, up or down (Enter to keep): "
+            [ -n "$REPLY" ] && cyros-brightness "$REPLY"
+            ;;
+        10)
+            cyros-volume
+            ask "Volume 0-100, up, down, mute or unmute (Enter to keep): "
+            [ -n "$REPLY" ] && cyros-volume "$REPLY"
+            ;;
+        11) cyros-input ;;
+        12)
+            cyros-wifi status || { pause; continue; }
+            ask "scan, connect, off (Enter to cancel): "
+            case $REPLY in
+                scan) cyros-wifi scan ;;
+                connect)
+                    ask "Network name: "; SSID=$REPLY
+                    ask "Passphrase (empty for open): "
+                    cyros-wifi connect "$SSID" "$REPLY"
+                    ;;
+                off) cyros-wifi off ;;
+            esac
+            ;;
+        13) cyros-info ;;
+        14) cyros-health ;;
+        15) tail -n 20 /var/log/cyros/cyros.log 2>/dev/null || echo "No events yet" ;;
+        16) cyros-power suspend ;;
+        17) cyros-power reboot ;;
+        18) cyros-power poweroff ;;
         0|q|Q) exit 0 ;;
-        *) echo "Invalid option" ;;
+        *) echo "Invalid option"; continue ;;
     esac
+    pause
 done

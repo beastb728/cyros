@@ -1,0 +1,85 @@
+#!/bin/sh
+#
+# cyros-learn [--show]
+#
+# Learn a profile for each game from the decision history
+# (/var/log/cyros/decisions.csv). For every game with at least
+# LEARN_MIN_SAMPLES samples, the average and 90th-percentile CPU use
+# decide what it needs:
+#
+#   p90 >= HEAVY_CPU            performance  (demanding game)
+#   p90 >= 35                   balanced     (moderate, e.g. 3D emulation)
+#   otherwise                   powersave    (light, e.g. 2D/retro)
+#
+# Results are merged into /var/lib/cyros/learned-profiles, which survives
+# reboots and the log rotation. Entries in /etc/cyros/game-profiles.conf
+# always take precedence.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+HISTORY="$CYROS_LOG/decisions.csv"
+LEARNED="$CYROS_LIB/learned-profiles"
+
+cyros_init_dirs
+
+show() {
+    echo "===== CyrOS Learned Game Profiles ====="
+    if [ -s "$LEARNED" ]; then
+        printf '%-20s %-12s %8s %8s %8s\n' GAME PROFILE "AVG CPU" "P90 CPU" SAMPLES
+        while read -r G P A P90 N; do
+            printf '%-20s %-12s %7s%% %7s%% %8s\n' "$G" "$P" "$A" "$P90" "$N"
+        done < "$LEARNED"
+    else
+        echo "Nothing learned yet. Play for a few minutes with CyrOS in auto mode."
+    fi
+}
+
+if [ "$1" = "--show" ]; then
+    show
+    exit 0
+fi
+
+[ -r "$HISTORY" ] || { echo "No decision history yet"; exit 0; }
+
+# Column positions are taken from the header so older logs still parse.
+NEW=$(awk -F, -v heavy="$HEAVY_CPU" -v min="$LEARN_MIN_SAMPLES" '
+    NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    !("class" in col) { exit }
+    $col["class"] == "gaming" && $col["game"] != "-" {
+        g = $col["game"]; n[g]++; sum[g] += $col["cpu"]
+        v[g, n[g]] = $col["cpu"] + 0
+    }
+    END {
+        for (g in n) {
+            if (n[g] < min) continue
+            # insertion sort of the samples for the 90th percentile
+            m = n[g]
+            for (i = 1; i <= m; i++) s[i] = v[g, i]
+            for (i = 2; i <= m; i++) {
+                x = s[i]; j = i - 1
+                while (j > 0 && s[j] > x) { s[j + 1] = s[j]; j-- }
+                s[j + 1] = x
+            }
+            p90 = s[int((m - 1) * 0.9) + 1]
+            avg = int(sum[g] / m + 0.5)
+            if (p90 >= heavy) p = "performance"
+            else if (p90 >= 35) p = "balanced"
+            else p = "powersave"
+            print g, p, avg, p90, m
+        }
+    }' "$HISTORY")
+
+# Merge: keep games not seen in the current history, replace the rest.
+TMP="$LEARNED.new.$$"
+{
+    [ -r "$LEARNED" ] && echo "$NEW" | awk 'NR == FNR { if ($1 != "") seen[$1] = 1; next } !($1 in seen)' - "$LEARNED"
+    [ -n "$NEW" ] && echo "$NEW"
+} | sort > "$TMP"
+mv -f "$TMP" "$LEARNED"
+
+if [ -n "$NEW" ]; then
+    echo "$NEW" | while read -r G P A P90 N; do
+        cyros_log "learned $G -> $P (avg ${A}%, p90 ${P90}%, $N samples)"
+    done
+fi
+show
