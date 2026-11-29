@@ -1,0 +1,6 @@
+config BR2_PACKAGE_CYROS_UI
+	bool "cyros-ui"
+	help
+	  Graphical, controller-driven CyrOS launcher for the Linux
+	  framebuffer: game library, quick settings, system status
+	  and power menu.

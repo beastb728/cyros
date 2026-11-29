@@ -1,0 +1,2 @@
+# HTTPS downloads for cyros-update (BusyBox's built-in TLS)
+CONFIG_FEATURE_WGET_HTTPS=y

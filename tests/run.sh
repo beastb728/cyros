@@ -454,6 +454,116 @@ expect_eq "forget removes network" 0 "$(grep -c 'Home' "$CYROS_WPA_CONF")"
 expect_eq "forget keeps others" 1 "$(grep -c 'Cafe' "$CYROS_WPA_CONF")"
 expect_eq "forget keeps header" 1 "$(grep -c ctrl_interface "$CYROS_WPA_CONF")"
 
+echo "== battery charge limit"
+new_system
+add_battery BAT0 70 Charging
+B="$CYROS_SYS/class/power_supply/BAT0"
+expect_match "unsupported limit" "does not support" "$(cyros-battery --limit 80)"
+echo 100 > "$B/charge_control_end_threshold"
+echo 0 > "$B/charge_control_start_threshold"
+cyros-battery --limit 80 >/dev/null
+expect_eq "limit set" 80 "$(cat "$B/charge_control_end_threshold")"
+expect_eq "resume threshold set" 75 "$(cat "$B/charge_control_start_threshold")"
+expect_match "limit shown" "charging stops at 80%" "$(cyros-battery)"
+cyros-battery --limit 30 >/dev/null && fail "rejects too-low limit" || ok "rejects too-low limit"
+echo "CHARGE_LIMIT=85" > "$CYROS_ETC/cyros.conf"
+cyros-battery --limit >/dev/null
+expect_eq "limit from config" 85 "$(cat "$B/charge_control_end_threshold")"
+cyros-battery --limit off >/dev/null
+expect_eq "limit off" 100 "$(cat "$B/charge_control_end_threshold")"
+echo 40000000 > "$B/energy_full"; echo 50000000 > "$B/energy_full_design"; echo 212 > "$B/cycle_count"
+expect_match "battery health" "Health   : 80% of design capacity" "$(cyros-battery)"
+expect_match "cycle count" "Cycles   : 212" "$(cyros-battery)"
+
+echo "== post-build"
+TD="$WORK/target"
+mkdir -p "$TD/etc"
+printf '::sysinit:/bin/mount -a\nconsole::respawn:/sbin/getty -L  console 0 vt100 # GENERIC_SERIAL\ntty1::respawn:/sbin/getty -L  tty1 0 vt100 # QEMU graphical window\n' > "$TD/etc/inittab"
+TARGET_DIR="$TD" sh "$ROOT/board/cyros/post-build.sh"
+expect_eq "one tty1 entry" 1 "$(grep -c '^tty1::' "$TD/etc/inittab")"
+expect_match "tty1 autologin" "getty -L -n -l /usr/lib/cyros/autologin 0 tty1" "$(cat "$TD/etc/inittab")"
+TARGET_DIR="$TD" sh "$ROOT/board/cyros/post-build.sh"
+expect_eq "post-build is idempotent" 1 "$(grep -c '^tty1::' "$TD/etc/inittab")"
+
+echo "== cyros-ui"
+UI="$ROOT/src/ui/cyros-ui"
+if [ -x "$UI" ]; then
+    new_system
+    printf '# lib\nSuper Tux | supertuxkart\nDoom | gzdoom\n' > "$CYROS_ETC/library.conf"
+    printf 'Doom\t3700\t3\t2026-11-29\n' > "$CYROS_LIB/playtime"
+    echo 0.9.9 > "$CYROS_ETC/version"
+    echo "57 Discharging" > "$CYROS_RUN/battery"
+    P="$WORK/ui.ppm"
+    "$UI" --render "$P" --size 640x480 >/dev/null
+    expect_eq "renders a PPM" "P6" "$(head -c 2 "$P")"
+    expect_eq "PPM size" $((640 * 480 * 3 + 15)) "$(wc -c < "$P")"
+    TOP=$(od -An -tx1 -j $((15 + (2 * 640 + 2) * 3)) -N3 "$P" | tr -d ' ')
+    expect_eq "top bar colour" 1a2029 "$TOP"
+    expect_eq "launch on A" "run: cyros-launch Super Tux" "$("$UI" --render "$P" --keys ok)"
+    expect_eq "move then launch" "run: cyros-launch Doom" "$("$UI" --render "$P" --keys down,ok)"
+    expect_eq "selection wraps" "run: cyros-launch Super Tux" "$("$UI" --render "$P" --keys up,up,ok)"
+    expect_eq "settings profile right" "run: cyros-profile performance" "$("$UI" --render "$P" --keys settings,right)"
+    expect_eq "settings profile left wraps" "run: cyros-profile powersave" "$("$UI" --render "$P" --keys settings,left)"
+    expect_eq "brightness up" "run: cyros-brightness up" "$("$UI" --render "$P" --keys settings,down,right)"
+    expect_eq "suspend" "run: cyros-power suspend" "$("$UI" --render "$P" --tab 3 --keys ok)"
+    expect_eq "reboot needs confirm" "" "$("$UI" --render "$P" --tab 3 --keys down,ok)"
+    expect_eq "reboot confirmed" "run: cyros-power reboot" "$("$UI" --render "$P" --tab 3 --keys down,ok,ok)"
+    expect_eq "confirm resets on move" "" "$("$UI" --render "$P" --tab 3 --keys down,ok,down,up,ok)"
+    expect_eq "exit to shell" "exit" "$("$UI" --render "$P" --tab 3 --keys up,ok)"
+    expect_eq "tabs cycle" "run: cyros-power suspend" "$("$UI" --render "$P" --keys next,next,next,ok)"
+    expect_eq "back goes home" "run: cyros-launch Super Tux" "$("$UI" --render "$P" --tab 2 --keys back,ok)"
+    "$UI" --render "$P" --size 1280x800 >/dev/null
+    expect_eq "renders large screens" $((1280 * 800 * 3 + 16)) "$(wc -c < "$P")"
+    rm -f "$CYROS_ETC/library.conf"
+    "$UI" --render "$P" >/dev/null && ok "renders empty library" || fail "renders empty library"
+    "$UI" --render "$P" --keys bogus >/dev/null 2>&1 && fail "rejects unknown key" || ok "rejects unknown key"
+    CYROS_FB=/nonexistent "$UI" >/dev/null 2>&1
+    expect_eq "no framebuffer exits 2" 2 "$?"
+else
+    fail "cyros-ui built" "run make -C src/ui first"
+fi
+
+echo "== cyros-update"
+new_system
+R="$WORK/root"
+mkdir -p "$R/etc/cyros" "$R/usr/bin"
+echo 0.1.0 > "$R/etc/cyros/version"
+echo "OLD" > "$R/usr/bin/cyros-status"
+echo "HEAVY_CPU=55" > "$R/etc/cyros/cyros.conf"
+echo "My Game | mygame" > "$R/etc/cyros/library.conf"
+printf '#!/bin/sh\necho "$1" >> "%s"\n' "$WORK/init.log" > "$WORK/init"
+chmod +x "$WORK/init"
+export CYROS_ROOT="$R" CYROS_INIT="$WORK/init"
+BOUT=$(CYROS_UI_BIN=/nonexistent sh "$ROOT/scripts/make-bundle.sh" "$WORK/out")
+BUNDLE=$(echo "$BOUT" | head -1)
+BHASH=$(echo "$BOUT" | sed -n 's/^sha256: //p')
+NEWV=$(cat "$OVERLAY/etc/cyros/version")
+[ -f "$BUNDLE" ] && ok "bundle built" || fail "bundle built"
+expect_eq "bundle has no user config" "" "$(tar xf "$BUNDLE" -O payload.tar.gz | gunzip -c | tar tf - | grep -E 'cyros.conf|library.conf|default_profile' )"
+expect_match "status before" "Version   : 0.1.0" "$(cyros-update status)"
+expect_match "install" "CyrOS $NEWV installed" "$(cyros-update install "$BUNDLE" --sha256 "$BHASH")"
+expect_eq "version updated" "$NEWV" "$(cat "$R/etc/cyros/version")"
+expect_eq "files replaced" "$(cat "$OVERLAY/usr/bin/cyros-status")" "$(cat "$R/usr/bin/cyros-status")"
+[ -x "$R/usr/bin/cyros-learn" ] && ok "new files added, modes kept" || fail "new files added, modes kept"
+expect_eq "user config kept" "HEAVY_CPU=55" "$(cat "$R/etc/cyros/cyros.conf")"
+expect_eq "library kept" "My Game | mygame" "$(cat "$R/etc/cyros/library.conf")"
+expect_eq "services stopped and started" "stop start" "$(tr '\n' ' ' < "$WORK/init.log" | sed 's/ $//')"
+expect_match "status after" "Rollback  : available (to 0.1.0)" "$(cyros-update status)"
+expect_match "same version skipped" "already installed" "$(cyros-update install "$BUNDLE")"
+expect_match "rollback" "CyrOS 0.1.0 restored" "$(cyros-update rollback)"
+expect_eq "version restored" 0.1.0 "$(cat "$R/etc/cyros/version")"
+expect_eq "old file restored" OLD "$(cat "$R/usr/bin/cyros-status")"
+[ ! -e "$R/usr/bin/cyros-learn" ] && ok "added files removed" || fail "added files removed"
+cyros-update rollback >/dev/null 2>&1 && fail "second rollback refused" || ok "second rollback refused"
+OUT=$(cyros-update install "$BUNDLE" --sha256 0000 2>&1)
+expect_match "wrong hash refused" "checksum mismatch" "$OUT"
+expect_eq "nothing changed on refusal" 0.1.0 "$(cat "$R/etc/cyros/version")"
+mkdir -p "$WORK/bad" && (cd "$WORK/bad" && tar xf "$BUNDLE" && echo junk >> payload.tar.gz && tar cf ../bad.tar manifest payload.tar.gz payload.sha256)
+expect_match "corrupt payload refused" "corrupt" "$(cyros-update install "$WORK/bad.tar" 2>&1)"
+echo "not a tar" > "$WORK/junk.tar"
+expect_match "junk refused" "not a CyrOS update bundle" "$(cyros-update install "$WORK/junk.tar" 2>&1)"
+unset CYROS_ROOT CYROS_INIT
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
