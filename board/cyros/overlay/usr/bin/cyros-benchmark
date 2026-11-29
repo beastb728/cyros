@@ -1,52 +1,56 @@
 #!/bin/sh
+#
+# cyros-benchmark: quick CPU loop and storage write test. Prints a score
+# (higher is better) and keeps the result in /var/lib/cyros/benchmark.log,
+# which survives reboots. Timing uses /proc/uptime (10 ms resolution).
 
-RESULTS="/tmp/cyros_benchmark.log"
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+RESULTS="$CYROS_LIB/benchmark.log"
+CPU_LOOPS="${CYROS_BENCH_LOOPS:-500000}"
+IO_KB="${CYROS_BENCH_IO_KB:-5000}"
+SCRATCH="${CYROS_BENCH_DIR:-$CYROS_LIB}/benchmark.bin"
+
+cyros_init_dirs
+
+# Centiseconds since boot.
+now_cs() {
+    awk '{ printf "%d\n", $1 * 100 }' "$CYROS_PROC/uptime"
+}
 
 echo "===== CyrOS Benchmark ====="
+echo "Profile: $(cyros_profile)"
 
-#
-# CPU Benchmark
-#
-
-CPU_START=$(date +%s)
-
+START=$(now_cs)
 i=0
-while [ $i -lt 500000 ]
+while [ $i -lt "$CPU_LOOPS" ]
 do
     i=$((i + 1))
 done
+CPU_CS=$(( $(now_cs) - START ))
 
-CPU_END=$(date +%s)
-CPU_TIME=$((CPU_END - CPU_START))
+START=$(now_cs)
+dd if=/dev/zero of="$SCRATCH" bs=1K count="$IO_KB" conv=fsync >/dev/null 2>&1 ||
+    dd if=/dev/zero of="$SCRATCH" bs=1K count="$IO_KB" >/dev/null 2>&1
+sync
+IO_CS=$(( $(now_cs) - START ))
+rm -f "$SCRATCH"
 
-#
-# IO Benchmark
-#
+# 100000 / total centiseconds: 1 s total scores 1000.
+SCORE=$(( 100000 / (CPU_CS + IO_CS + 1) ))
 
-IO_START=$(date +%s)
-
-dd if=/dev/zero of=/tmp/benchmark.bin bs=1K count=5000 >/dev/null 2>&1
-
-IO_END=$(date +%s)
-IO_TIME=$((IO_END - IO_START))
-
-rm -f /tmp/benchmark.bin
-
-#
-# Score
-#
-
-SCORE=$((1000 / (CPU_TIME + IO_TIME + 1)))
+fmt() { printf '%d.%02ds' $(($1 / 100)) $(($1 % 100)); }
 
 {
-    echo "Timestamp: $(date)"
-    echo "CPU Benchmark: ${CPU_TIME}s"
-    echo "IO Benchmark: ${IO_TIME}s"
+    echo "Timestamp: $(cyros_timestamp)"
+    echo "Profile: $(cyros_profile)"
+    echo "CPU Benchmark: $(fmt $CPU_CS)"
+    echo "IO Benchmark: $(fmt $IO_CS)"
     echo "CyrOS Score: ${SCORE}"
     echo "----------------------"
 } >> "$RESULTS"
 
 echo
-echo "CPU Benchmark : ${CPU_TIME}s"
-echo "IO Benchmark  : ${IO_TIME}s"
+echo "CPU Benchmark : $(fmt $CPU_CS)"
+echo "IO Benchmark  : $(fmt $IO_CS)"
 echo "CyrOS Score   : ${SCORE}"

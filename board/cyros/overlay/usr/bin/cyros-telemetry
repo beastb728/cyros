@@ -1,31 +1,26 @@
 #!/bin/sh
+#
+# cyros-telemetry: write one detailed system snapshot to the telemetry log
+# and print it.
 
-TELEMETRY_FILE="/tmp/cyros_telemetry.log"
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
-echo "========================================" >> "$TELEMETRY_FILE"
+cyros_init_dirs
+LOG="$CYROS_LOG/telemetry.log"
 
 {
     echo "===== CyrOS Telemetry ====="
-    echo "Timestamp: $(date)"
+    echo "Timestamp: $(cyros_timestamp)"
     echo "Kernel: $(uname -r)"
     echo "Architecture: $(uname -m)"
     echo "Hostname: $(hostname)"
     echo "CPU Count: $(nproc)"
-
-    echo "CPU Model:"
-    grep "model name" /proc/cpuinfo | head -1
-
-    echo "Memory:"
-    grep MemTotal /proc/meminfo
-
-    echo "Load Average:"
-    cat /proc/loadavg
-
-    echo "Process Count:"
-    ps | wc -l
-
-    echo "Uptime:"
-    uptime
-
+    echo "CPU Model: $(grep -m1 "model name" "$CYROS_PROC/cpuinfo" | cut -d: -f2- | sed 's/^ //')"
+    echo "Memory Total: $(cyros_mem_total_kb) kB"
+    echo "Memory Available: $(cyros_mem_available_kb) kB"
+    echo "Load Average: $(cat "$CYROS_PROC/loadavg")"
+    echo "Process Count: $(ls -d "$CYROS_PROC"/[0-9]* 2>/dev/null | wc -l)"
+    echo "Battery: $(cyros_battery)"
+    echo "Uptime: $(uptime)"
     echo
-} >> "$TELEMETRY_FILE"
+} | tee -a "$LOG"

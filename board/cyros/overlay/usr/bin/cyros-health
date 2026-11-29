@@ -1,23 +1,19 @@
 #!/bin/sh
+#
+# cyros-health: memory use, load average and process count.
 
-TOTAL=$(grep MemTotal /proc/meminfo | awk '{print $2}')
-AVAILABLE=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
+TOTAL=$(cyros_mem_total_kb)
+AVAILABLE=$(cyros_mem_available_kb)
 USED=$((TOTAL - AVAILABLE))
-PERCENT=$((USED * 100 / TOTAL))
+PERCENT=0
+[ "$TOTAL" -gt 0 ] && PERCENT=$((USED * 100 / TOTAL))
 
 echo "===== CyrOS Health ====="
-
 echo "Memory Usage: ${PERCENT}%"
 echo "Used Memory: ${USED} kB"
 echo "Available Memory: ${AVAILABLE} kB"
-
 echo
-
-echo "Load Average:"
-cat /proc/loadavg
-
-echo
-
-echo "Process Count:"
-ps | wc -l
+echo "Load Average: $(cat "$CYROS_PROC/loadavg")"
+echo "Process Count: $(ls -d "$CYROS_PROC"/[0-9]* 2>/dev/null | wc -l)"
