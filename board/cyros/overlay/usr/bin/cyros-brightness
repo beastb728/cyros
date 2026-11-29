@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# cyros-brightness            show screen brightness
+# cyros-brightness <0-100>    set it, in percent
+# cyros-brightness up|down    change it by 10 points
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+BL=""
+for D in "$CYROS_SYS"/class/backlight/*; do
+    [ -d "$D" ] && BL=$D && break
+done
+if [ -z "$BL" ]; then
+    echo "No backlight found"
+    exit 1
+fi
+
+MAX=$(cyros_read "$BL/max_brightness" 1)
+CUR=$(cyros_read "$BL/brightness" 0)
+PCT=$(( (CUR * 100 + MAX / 2) / MAX ))
+
+case "$1" in
+    "") echo "Brightness: ${PCT}%"; exit 0 ;;
+    up) NEW=$((PCT + 10)) ;;
+    down) NEW=$((PCT - 10)) ;;
+    *[!0-9]*) echo "Usage: cyros-brightness [0-100|up|down]"; exit 1 ;;
+    *) NEW=$1 ;;
+esac
+[ "$NEW" -gt 100 ] && NEW=100
+[ "$NEW" -lt 5 ] && NEW=5   # never fully black
+echo $(( MAX * NEW / 100 )) > "$BL/brightness" || exit 1
+echo "Brightness: ${NEW}%"

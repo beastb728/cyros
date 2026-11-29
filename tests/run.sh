@@ -9,6 +9,7 @@ OVERLAY="$ROOT/board/cyros/overlay"
 SH="${TEST_SHELL:-sh}"
 
 export CYROS_LIBDIR="$OVERLAY/usr/lib/cyros"
+export CYROS_SYSLOG=no
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -160,7 +161,7 @@ echo "== cyros-applyprofile"
 new_system
 OUT=$(cyros-applyprofile performance)
 expect_match "no cpufreq is not an error" "no CPU frequency scaling" "$OUT"
-expect_eq "applied recorded" "performance (no cpufreq)" "$(cat "$CYROS_RUN/applied")"
+expect_eq "applied recorded" "performance (no tunable hardware)" "$(cat "$CYROS_RUN/applied")"
 add_policy policy0 "performance powersave schedutil"
 add_policy policy1 "performance conservative ondemand"
 cyros-applyprofile powersave >/dev/null
@@ -257,6 +258,201 @@ expect_match "benchmark history" "CyrOS Score" "$(cyros-scores)"
 cyros-telemetryd --once
 expect_match "telemetry snapshot" "Battery: 55 Discharging" "$(cat "$CYROS_LOG/telemetry.log")"
 expect_match "menu exits" "===== CyrOS =====" "$(echo 0 | cyros-menu)"
+
+echo "== configuration"
+new_system
+echo "HEAVY_CPU=50" > "$CYROS_ETC/cyros.conf"
+expect_eq "config overrides threshold" "heavy -" "$(cyros-classify 55)"
+expect_eq "shipped config parses" "" "$($SH -c ". '$OVERLAY/etc/cyros/cyros.conf'" 2>&1)"
+cp "$OVERLAY/etc/cyros/cyros.conf" "$CYROS_ETC/cyros.conf"
+expect_eq "shipped config keeps defaults" "interactive -" "$(cyros-classify 55)"
+
+echo "== thermal"
+new_system
+expect_eq "no sensors" none "$(lib cyros_temp)"
+add_zone() {   # name type millidegrees
+    mkdir -p "$CYROS_SYS/class/thermal/$1"
+    echo "$2" > "$CYROS_SYS/class/thermal/$1/type"
+    echo "$3" > "$CYROS_SYS/class/thermal/$1/temp"
+}
+add_zone thermal_zone0 acpitz 45000
+add_zone thermal_zone1 x86_pkg_temp 83500
+expect_eq "hottest zone" 83 "$(lib cyros_temp)"
+expect_match "thermal tool" "x86_pkg_temp" "$(cyros-thermal)"
+expect_eq "hot lowers performance"    "balanced thermal-hot"        "$(lib cyros_decide gaming 50 none AC 85 -)"
+expect_eq "hot leaves balanced alone" "balanced default"            "$(lib cyros_decide interactive 30 none AC 85 -)"
+expect_eq "critical forces powersave" "powersave thermal-critical"  "$(lib cyros_decide gaming 50 none AC 95 -)"
+expect_eq "battery critical first"    "powersave battery-critical"  "$(lib cyros_decide gaming 50 5 Discharging 95 -)"
+expect_eq "cool is unaffected"        "performance gaming"          "$(lib cyros_decide gaming 50 none AC 60 -)"
+add_battery BAT0 80 Discharging
+add_zone thermal_zone1 x86_pkg_temp 95000
+echo powersave > "$CYROS_RUN/recommendation"
+echo thermal-critical > "$CYROS_RUN/reason"
+cyros-autoprofiled --once
+expect_eq "thermal critical applied at once" powersave "$(cat "$CYROS_ETC/default_profile")"
+expect_match "decisiond records temp" "thermal-critical" "$(cyros-decisiond --once)"
+expect_eq "temp file" 95 "$(cat "$CYROS_RUN/temp")"
+
+echo "== GPU, TDP and backlight"
+new_system
+mkdir -p "$CYROS_SYS/class/drm/card0/device" "$CYROS_SYS/class/drm/card0-eDP-1" "$CYROS_SYS/class/drm/card1"
+echo auto > "$CYROS_SYS/class/drm/card0/device/power_dpm_force_performance_level"
+echo 1450 > "$CYROS_SYS/class/drm/card1/gt_RP0_freq_mhz"
+echo 350 > "$CYROS_SYS/class/drm/card1/gt_RPn_freq_mhz"
+echo 1450 > "$CYROS_SYS/class/drm/card1/gt_max_freq_mhz"
+RAPL="$CYROS_SYS/class/powercap/intel-rapl:0"
+mkdir -p "$RAPL" "$CYROS_SYS/class/powercap/intel-rapl:0:0"
+echo 15000000 > "$RAPL/constraint_0_power_limit_uw"
+echo 15000000 > "$CYROS_SYS/class/powercap/intel-rapl:0:0/constraint_0_power_limit_uw"
+mkdir -p "$CYROS_SYS/class/backlight/amdgpu_bl0"
+echo 255 > "$CYROS_SYS/class/backlight/amdgpu_bl0/max_brightness"
+echo 255 > "$CYROS_SYS/class/backlight/amdgpu_bl0/brightness"
+OUT=$(cyros-applyprofile powersave)
+expect_eq "amdgpu low" low "$(cat "$CYROS_SYS/class/drm/card0/device/power_dpm_force_performance_level")"
+expect_eq "i915 clock capped" 1010 "$(cat "$CYROS_SYS/class/drm/card1/gt_max_freq_mhz")"
+expect_eq "TDP untouched when unset" 15000000 "$(cat "$RAPL/constraint_0_power_limit_uw")"
+expect_eq "backlight untouched when unset" 255 "$(cat "$CYROS_SYS/class/backlight/amdgpu_bl0/brightness")"
+expect_match "summary lists gpu" "gpu card0=low" "$OUT"
+printf 'TDP_POWERSAVE=6\nBACKLIGHT_POWERSAVE=50\n' > "$CYROS_ETC/cyros.conf"
+cyros-applyprofile powersave >/dev/null
+expect_eq "TDP set" 6000000 "$(cat "$RAPL/constraint_0_power_limit_uw")"
+expect_eq "RAPL subzone untouched" 15000000 "$(cat "$CYROS_SYS/class/powercap/intel-rapl:0:0/constraint_0_power_limit_uw")"
+expect_eq "backlight dimmed" 127 "$(cat "$CYROS_SYS/class/backlight/amdgpu_bl0/brightness")"
+cyros-applyprofile performance >/dev/null
+expect_eq "amdgpu high" high "$(cat "$CYROS_SYS/class/drm/card0/device/power_dpm_force_performance_level")"
+expect_eq "i915 clock restored" 1450 "$(cat "$CYROS_SYS/class/drm/card1/gt_max_freq_mhz")"
+expect_eq "brightness tool reads" "Brightness: 50%" "$(cyros-brightness)"
+cyros-brightness up >/dev/null
+expect_eq "brightness up" 153 "$(cat "$CYROS_SYS/class/backlight/amdgpu_bl0/brightness")"
+cyros-brightness 0 >/dev/null
+expect_eq "brightness floor" 12 "$(cat "$CYROS_SYS/class/backlight/amdgpu_bl0/brightness")"
+
+echo "== per-game profiles and learning"
+new_system
+printf '# comment\nretroarch = balanced\nChrono Trigger = powersave\n' > "$CYROS_ETC/game-profiles.conf"
+expect_eq "user game profile" "balanced game-user" "$(lib cyros_decide gaming 50 none AC none retroarch)"
+expect_eq "names with spaces" "powersave game-user" "$(lib cyros_decide gaming 50 none AC none Chrono_Trigger)"
+expect_eq "unknown game" "performance gaming" "$(lib cyros_decide gaming 50 none AC none other)"
+H="$CYROS_LOG/decisions.csv"
+echo "time,cpu,predicted,load,mem_avail_kb,battery,battery_status,temp_c,class,game,recommendation,reason" > "$H"
+i=0
+while [ $i -lt 40 ]; do
+    echo "$i,$((10 + i % 5)),12,0.5,100000,none,AC,50,gaming,snes9x,performance,gaming" >> "$H"
+    echo "$i,$((80 + i % 10)),85,2.0,100000,none,AC,60,gaming,gzdoom,performance,gaming" >> "$H"
+    echo "$i,40,40,1.0,100000,none,AC,50,gaming,dolphin-emu,performance,gaming" >> "$H"
+    [ $i -lt 10 ] && echo "$i,5,5,0.1,100000,none,AC,50,gaming,rare,performance,gaming" >> "$H"
+    i=$((i + 1))
+done
+cyros-learn >/dev/null
+L="$CYROS_LIB/learned-profiles"
+expect_eq "light game learns powersave" powersave "$(awk '$1=="snes9x"{print $2}' "$L")"
+expect_eq "heavy game learns performance" performance "$(awk '$1=="gzdoom"{print $2}' "$L")"
+expect_eq "moderate game learns balanced" balanced "$(awk '$1=="dolphin-emu"{print $2}' "$L")"
+expect_eq "too few samples not learned" "" "$(awk '$1=="rare"{print $2}' "$L")"
+expect_eq "learned profile used" "powersave game-learned" "$(lib cyros_decide gaming 20 none AC none snes9x)"
+echo "snes9x = performance" >> "$CYROS_ETC/game-profiles.conf"
+expect_eq "user beats learned" "performance game-user" "$(lib cyros_decide gaming 20 none AC none snes9x)"
+expect_eq "learned performance still limited on low battery" "balanced gaming-low-battery" "$(lib cyros_decide gaming 80 20 Discharging none gzdoom)"
+echo "time,cpu,predicted,load,mem_avail_kb,battery,battery_status,temp_c,class,game,recommendation,reason" > "$H"
+cyros-learn >/dev/null
+expect_eq "learning keeps games missing from new history" 3 "$(wc -l < "$L")"
+expect_match "learn --show" "dolphin-emu" "$(cyros-learn --show)"
+
+echo "== launcher"
+new_system
+add_policy policy0 "performance powersave schedutil"
+cat > "$CYROS_ETC/library.conf" <<'LIB'
+# test library
+Quick Game | sleep 1
+Failing Game | exit 3
+Check Game | cyros-classify 5 > "$CYROS_RUN/seen"
+LIB
+expect_match "library lists" " 1. Quick Game" "$(cyros-games)"
+expect_match "never played" "never played" "$(cyros-games)"
+OUT=$(cyros-launch 1)
+expect_match "launch by number" "Quick Game exited" "$OUT"
+expect_eq "auto mode switched to gaming profile" performance "$(cat "$CYROS_ETC/default_profile")"
+expect_eq "launch marker cleaned" "no" "$([ -f "$CYROS_RUN/launched" ] && echo yes || echo no)"
+expect_match "playtime recorded" "1 sessions" "$(cyros-games)"
+cyros-launch "quick game" >/dev/null
+expect_match "launch by name, sessions add up" "2 sessions" "$(cyros-games)"
+cyros-launch "Failing Game" >/dev/null
+expect_eq "exit status passed through" 3 "$?"
+cyros-launch 3 >/dev/null
+expect_eq "classifier sees launched game" "gaming Check_Game" "$(cat "$CYROS_RUN/seen")"
+cyros-launch nope >/dev/null 2>&1 && fail "unknown game rejected" || ok "unknown game rejected"
+expect_match "launch events logged" "launch Quick Game" "$(cat "$CYROS_LOG/cyros.log")"
+
+echo "== watchdog"
+new_system
+mkdir -p "$WORK/stub"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "$WORK/ssd.log" > "$WORK/stub/start-stop-daemon"
+chmod +x "$WORK/stub/start-stop-daemon"
+echo 999999 > "$CYROS_RUN/cyros-decisiond.pid"
+sh -c 'exit 0' & echo $! > "$CYROS_RUN/cyros-telemetryd.pid"; wait
+sleep 60 & echo $! > "$CYROS_RUN/cyros-autoprofiled.pid"; LIVE=$!
+CYROS_SSD="$WORK/stub/start-stop-daemon" cyros-watchdogd --once
+expect_eq "restarts dead services only" 2 "$(wc -l < "$WORK/ssd.log")"
+expect_match "restart logged" "restarted cyros-decisiond" "$(cat "$CYROS_LOG/cyros.log")"
+for i in 1 2 3 4 5; do CYROS_SSD="$WORK/stub/start-stop-daemon" cyros-watchdogd --once; done
+[ -f "$CYROS_RUN/cyros-decisiond.disabled" ] && ok "gives up after repeated crashes" || fail "gives up after repeated crashes"
+expect_match "status shows failed" "cyros-decisiond: failed" "$(cyros-status)"
+expect_match "status shows running" "cyros-autoprofiled: running" "$(cyros-status)"
+kill $LIVE 2>/dev/null
+
+echo "== input, power, wifi"
+new_system
+mkdir -p "$CYROS_PROC/bus/input"
+cat > "$CYROS_PROC/bus/input/devices" <<'DEV'
+I: Bus=0019 Vendor=0000 Product=0001 Version=0000
+N: Name="Power Button"
+H: Handlers=kbd event0 
+B: EV=3
+B: KEY=8000 10000000000000 0
+
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab41
+N: Name="AT Translated Set 2 keyboard"
+H: Handlers=kbd event1 
+B: EV=120013
+B: KEY=402000007 ff803078f800d001 feffffdfffcfffff fffffffffffffffe
+B: LED=7
+
+I: Bus=0011 Vendor=0002 Product=0006 Version=0000
+N: Name="ImExPS/2 Generic Explorer Mouse"
+H: Handlers=event2 
+B: EV=7
+B: KEY=1f0000 0 0 0 0
+B: REL=143
+
+I: Bus=0003 Vendor=045e Product=028e Version=0110
+N: Name="Microsoft X-Box 360 pad"
+H: Handlers=event5 js0 
+B: ABS=3003f
+
+I: Bus=0003 Vendor=054c Product=0ce6 Version=8111
+N: Name="Sony Interactive Entertainment DualSense Wireless Controller"
+H: Handlers=event6 
+B: ABS=3003f
+DEV
+OUT=$(cyros-input)
+expect_match "controller found" "controller  Microsoft X-Box 360 pad" "$OUT"
+expect_match "controller devices" "/dev/input/event5 /dev/input/js0" "$OUT"
+expect_match "keyboard found" "keyboard    AT Translated Set 2 keyboard" "$OUT"
+expect_match "mouse found" "mouse       ImExPS/2 Generic Explorer Mouse" "$OUT"
+expect_match "power button" "button      Power Button" "$OUT"
+expect_match "controller by name without joydev" "controller  Sony Interactive" "$OUT"
+expect_match "controller count" "2 controller(s) connected" "$OUT"
+mkdir -p "$CYROS_SYS/power"; echo "freeze" > "$CYROS_SYS/power/state"
+cyros-power suspend >/dev/null && fail "suspend refused without mem" || ok "suspend refused without mem"
+expect_match "power status" "Sleep states: freeze" "$(cyros-power status)"
+expect_match "no wifi" "No Wi-Fi interface" "$(cyros-wifi status)"
+mkdir -p "$CYROS_SYS/class/net/wlan0/wireless"
+export CYROS_WPA_CONF="$S/wpa.conf"
+printf 'ctrl_interface=/var/run/wpa_supplicant\nnetwork={\n\tssid="Home"\n\tpsk=abc\n}\nnetwork={\n\tssid="Cafe"\n\tkey_mgmt=NONE\n}\n' > "$CYROS_WPA_CONF"
+cyros-wifi forget Home >/dev/null
+expect_eq "forget removes network" 0 "$(grep -c 'Home' "$CYROS_WPA_CONF")"
+expect_eq "forget keeps others" 1 "$(grep -c 'Cafe' "$CYROS_WPA_CONF")"
+expect_eq "forget keeps header" 1 "$(grep -c ctrl_interface "$CYROS_WPA_CONF")"
 
 echo
 echo "$PASS passed, $FAIL failed"

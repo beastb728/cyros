@@ -1,20 +1,31 @@
 #!/bin/sh
 #
-# cyros-autoprofiled [--once]
+# cyros-autoprofiled [--once | --now]
 #
 # Makes the decision engine's recommendation the active profile and
 # applies it to the hardware. A new recommendation must hold for
-# CYROS_AUTOPROFILE_STABLE consecutive checks (default 2) before it is
-# applied, so short spikes do not flap the governor. Critical-battery
-# recommendations are applied at once. Does nothing in manual mode
-# (see cyros-profile).
+# AUTOPROFILE_STABLE consecutive checks before it is applied, so short
+# spikes do not flap the governor. Critical battery or temperature is
+# applied at once. Does nothing in manual mode (see cyros-profile).
+#
+#   --once  run one check and exit
+#   --now   apply the current recommendation immediately and exit
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
-INTERVAL="${CYROS_AUTOPROFILE_INTERVAL:-5}"
-STABLE="${CYROS_AUTOPROFILE_STABLE:-2}"
+INTERVAL="${CYROS_AUTOPROFILE_INTERVAL:-$AUTOPROFILE_INTERVAL}"
+STABLE="${CYROS_AUTOPROFILE_STABLE:-$AUTOPROFILE_STABLE}"
 
 cyros_init_dirs
+
+switch_to() {
+    cyros_write "$CYROS_ETC/default_profile" "$1"
+    cyros_write "$CYROS_RUN/pending" ""
+    cyros-applyprofile "$1" >/dev/null
+    MSG="profile $2 -> $1 ($(cyros_read "$CYROS_RUN/reason" auto))"
+    echo "$(cyros_timestamp) $2 -> $1 ($(cyros_read "$CYROS_RUN/reason" auto))" >> "$CYROS_LOG/profile.log"
+    cyros_log "$MSG"
+}
 
 check_once() {
     [ "$(cyros_mode)" = auto ] || return 0
@@ -28,6 +39,11 @@ check_once() {
         return 0
     fi
 
+    if [ "$1" = now ] || cyros_urgent_reason "$(cyros_read "$CYROS_RUN/reason")"; then
+        switch_to "$REC" "$CURRENT"
+        return 0
+    fi
+
     set -- $(cyros_read "$CYROS_RUN/pending" "")
     if [ "$1" = "$REC" ]; then
         COUNT=$(( $2 + 1 ))
@@ -35,20 +51,17 @@ check_once() {
         COUNT=1
     fi
 
-    if [ "$COUNT" -ge "$STABLE" ] || [ "$(cyros_read "$CYROS_RUN/reason")" = battery-critical ]; then
-        cyros_write "$CYROS_ETC/default_profile" "$REC"
-        cyros_write "$CYROS_RUN/pending" ""
-        cyros-applyprofile "$REC" >/dev/null
-        echo "$(cyros_timestamp) $CURRENT -> $REC ($(cyros_read "$CYROS_RUN/reason" auto))" >> "$CYROS_LOG/profile.log"
+    if [ "$COUNT" -ge "$STABLE" ]; then
+        switch_to "$REC" "$CURRENT"
     else
         cyros_write "$CYROS_RUN/pending" "$REC $COUNT"
     fi
 }
 
-if [ "$1" = "--once" ]; then
-    check_once
-    exit 0
-fi
+case "$1" in
+    --once) check_once; exit 0 ;;
+    --now)  check_once now; exit 0 ;;
+esac
 
 # Make sure the hardware matches the stored profile after boot.
 cyros-applyprofile >/dev/null

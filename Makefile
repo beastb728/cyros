@@ -13,6 +13,7 @@ BR_MAKE       := $(MAKE) -C $(BUILDROOT)
 SCRIPTS       := $(wildcard board/cyros/overlay/usr/bin/*) \
                  board/cyros/overlay/usr/lib/cyros/common.sh \
                  board/cyros/overlay/etc/init.d/S99cyros \
+                 board/cyros/overlay/etc/profile.d/cyros.sh \
                  board/cyros/post-image.sh tests/run.sh
 
 .PHONY: all build config menuconfig linux-menuconfig savedefconfig run test lint clean distclean

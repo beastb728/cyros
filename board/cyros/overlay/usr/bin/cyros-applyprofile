@@ -2,13 +2,18 @@
 #
 # cyros-applyprofile [profile]
 #
-# Push a power profile to the hardware: the CPU frequency governor, the
-# frequency ceiling and, where the driver has one, the energy/performance
-# preference. With no argument, applies the active profile.
+# Push a power profile to the hardware. With no argument, applies the
+# active profile. For each piece of hardware that is present:
 #
-#   performance  fastest governor, full clock range
-#   balanced     schedutil (or ondemand/conservative), full clock range
-#   powersave    slowest governor available, clocks capped at ~60%
+#   CPU (cpufreq)     governor, clock ceiling, energy/performance hint
+#   GPU (amdgpu)      power_dpm_force_performance_level high/auto/low
+#   GPU (i915)        maximum GPU clock
+#   TDP (RAPL)        package power limit, if TDP_<PROFILE> is set
+#   Screen backlight  brightness, if BACKLIGHT_<PROFILE> is set
+#
+#   performance  fastest governor, full clocks
+#   balanced     schedutil (or ondemand/conservative), full clocks
+#   powersave    slowest governor, clocks capped at POWERSAVE_FREQ_CAP %
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
@@ -20,12 +25,16 @@ if ! cyros_is_profile "$PROFILE"; then
 fi
 
 case "$PROFILE" in
-    performance) GOVERNORS="performance schedutil ondemand"; EPP="performance"; CAP=100 ;;
-    balanced)    GOVERNORS="schedutil ondemand conservative powersave"; EPP="balance_performance"; CAP=100 ;;
-    powersave)   GOVERNORS="powersave conservative schedutil ondemand"; EPP="power"; CAP=60 ;;
+    performance)
+        GOVERNORS="performance schedutil ondemand"; EPP="performance"; CAP=100
+        AMD_LEVEL=high; TDP=$TDP_PERFORMANCE; BACKLIGHT=$BACKLIGHT_PERFORMANCE ;;
+    balanced)
+        GOVERNORS="schedutil ondemand conservative powersave"; EPP="balance_performance"; CAP=100
+        AMD_LEVEL=auto; TDP=$TDP_BALANCED; BACKLIGHT=$BACKLIGHT_BALANCED ;;
+    powersave)
+        GOVERNORS="powersave conservative schedutil ondemand"; EPP="power"; CAP=$POWERSAVE_FREQ_CAP
+        AMD_LEVEL=low; TDP=$TDP_POWERSAVE; BACKLIGHT=$BACKLIGHT_POWERSAVE ;;
 esac
-
-CPUFREQ="$CYROS_SYS/devices/system/cpu/cpufreq"
 
 # Pick the first governor from $1 that this policy offers.
 pick_governor() {
@@ -41,17 +50,15 @@ set_value() {
     echo "$2" > "$1" 2>/dev/null
 }
 
-APPLIED=0
 SUMMARY=""
+add() { SUMMARY="${SUMMARY:+$SUMMARY; }$*"; }
 
-for POLICY in "$CPUFREQ"/policy*; do
+# --- CPU ---
+CPU_DONE=""
+for POLICY in "$CYROS_SYS"/devices/system/cpu/cpufreq/policy*; do
     [ -d "$POLICY" ] || continue
-    NAME=$(basename "$POLICY")
-
     GOV=$(pick_governor "$GOVERNORS" "$POLICY") || GOV=""
-    if [ -n "$GOV" ] && set_value "$POLICY/scaling_governor" "$GOV"; then
-        :
-    else
+    if [ -z "$GOV" ] || ! set_value "$POLICY/scaling_governor" "$GOV"; then
         GOV=$(cyros_read "$POLICY/scaling_governor" "?")
     fi
 
@@ -67,18 +74,53 @@ for POLICY in "$CPUFREQ"/policy*; do
     if [ -f "$POLICY/energy_performance_preference" ]; then
         set_value "$POLICY/energy_performance_preference" "$EPP" || true
     fi
-
-    APPLIED=$((APPLIED + 1))
-    SUMMARY="$SUMMARY $NAME=$GOV"
+    CPU_DONE="$CPU_DONE $(basename "$POLICY")=$GOV"
 done
+[ -n "$CPU_DONE" ] && add "cpu$CPU_DONE"
+
+# --- GPU ---
+for CARD in "$CYROS_SYS"/class/drm/card[0-9]*; do
+    [ -d "$CARD" ] || continue
+    case "$(basename "$CARD")" in *-*) continue ;; esac   # connectors
+    NAME=$(basename "$CARD")
+    if set_value "$CARD/device/power_dpm_force_performance_level" "$AMD_LEVEL"; then
+        add "gpu $NAME=$AMD_LEVEL"
+    elif [ -f "$CARD/gt_RP0_freq_mhz" ]; then
+        GMAX=$(cyros_read "$CARD/gt_RP0_freq_mhz" 0)
+        GMIN=$(cyros_read "$CARD/gt_RPn_freq_mhz" 0)
+        GLIMIT=$(( GMIN + (GMAX - GMIN) * CAP / 100 ))
+        set_value "$CARD/gt_max_freq_mhz" "$GLIMIT" && add "gpu $NAME=${GLIMIT}MHz"
+    fi
+done
+
+# --- TDP ---
+if [ -n "$TDP" ]; then
+    for ZONE in "$CYROS_SYS"/class/powercap/intel-rapl:[0-9]*; do
+        [ -d "$ZONE" ] || continue
+        case "$(basename "$ZONE")" in *:*:*) continue ;; esac   # subzones
+        set_value "$ZONE/constraint_0_power_limit_uw" $(( TDP * 1000000 )) &&
+            add "tdp $(basename "$ZONE")=${TDP}W"
+    done
+fi
+
+# --- Backlight ---
+if [ -n "$BACKLIGHT" ]; then
+    for BL in "$CYROS_SYS"/class/backlight/*; do
+        [ -d "$BL" ] || continue
+        BMAX=$(cyros_read "$BL/max_brightness" 0)
+        [ "$BMAX" -gt 0 ] || continue
+        set_value "$BL/brightness" $(( BMAX * BACKLIGHT / 100 )) &&
+            add "backlight $(basename "$BL")=${BACKLIGHT}%"
+    done
+fi
 
 cyros_init_dirs
 
-if [ "$APPLIED" -eq 0 ]; then
-    cyros_write "$CYROS_RUN/applied" "$PROFILE (no cpufreq)"
-    echo "Profile $PROFILE recorded; no CPU frequency scaling on this machine"
+if [ -z "$SUMMARY" ]; then
+    cyros_write "$CYROS_RUN/applied" "$PROFILE (no tunable hardware)"
+    echo "Profile $PROFILE recorded; no CPU frequency scaling or other tunable hardware found"
     exit 0
 fi
 
 cyros_write "$CYROS_RUN/applied" "$PROFILE"
-echo "Profile $PROFILE applied:$SUMMARY"
+echo "Profile $PROFILE applied: $SUMMARY"
