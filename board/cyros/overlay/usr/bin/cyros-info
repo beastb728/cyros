@@ -2,12 +2,14 @@
 #
 # cyros-info: version, kernel, architecture and uptime.
 
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
 echo "================================="
 echo "            CyrOS"
 echo "Adaptive Gaming Operating System"
 echo "================================="
 echo
-echo "Version     : $(cat /etc/cyros/version 2>/dev/null || echo unknown)"
+echo "Version     : $(cyros_version)"
 echo "Kernel      : $(uname -r)"
 echo "Architecture: $(uname -m)"
 echo "CPUs        : $(nproc)"

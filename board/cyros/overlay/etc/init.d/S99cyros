@@ -2,7 +2,7 @@
 #
 # Start/stop the CyrOS services.
 
-DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-watchdogd"
+DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-keyd cyros-watchdogd"
 RUN=/run/cyros
 
 start() {
@@ -11,6 +11,7 @@ start() {
     # Clear the watchdog's crash bookkeeping from the previous run.
     rm -f /run/cyros/*.disabled /run/cyros/*.restarts
     for D in $DAEMONS; do
+        [ -x "/usr/bin/$D" ] || continue
         printf '[CyrOS] Starting %s: ' "$D"
         if start-stop-daemon -S -q -b -m -p "$RUN/$D.pid" -x "/usr/bin/$D"; then
             echo "OK"
@@ -22,12 +23,20 @@ start() {
     . /etc/cyros/cyros.conf 2>/dev/null
     [ -n "$CHARGE_LIMIT" ] && /usr/bin/cyros-battery --limit >/dev/null 2>&1
     logger -t cyros "services started" 2>/dev/null
+    # On the A/B layout, confirm this slot once the services have been up
+    # for a while; an update that never gets here is rolled back by GRUB.
+    # (Detached like the services: a plain background job would be killed
+    # with the boot scripts' session.)
+    if grep -q 'cyros\.slot=' /proc/cmdline; then
+        start-stop-daemon -S -q -b -m -p "$RUN/mark-good.pid" \
+            -x /usr/bin/cyros-update -- mark-good --wait
+    fi
     echo "[CyrOS] Initialization complete"
 }
 
 stop() {
     # Stop the watchdog first so it does not restart the others.
-    for D in cyros-watchdogd cyros-autoprofiled cyros-decisiond cyros-telemetryd; do
+    for D in cyros-watchdogd cyros-keyd cyros-autoprofiled cyros-decisiond cyros-telemetryd; do
         printf '[CyrOS] Stopping %s: ' "$D"
         # The daemons are shell scripts, so match on the pid file only.
         if start-stop-daemon -K -q -p "$RUN/$D.pid"; then

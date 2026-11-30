@@ -43,7 +43,9 @@ forget() {
             if (t == "}") { if (keep) printf "%s", block; inb = 0 }
             next
         }
-        { print }' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+        { print }' "$CONF" > "$CONF.new" && cat "$CONF.new" > "$CONF"
+    # rewritten in place, not renamed: the file may be bind-mounted from /data
+    rm -f "$CONF.new"
 }
 
 case "$1" in
