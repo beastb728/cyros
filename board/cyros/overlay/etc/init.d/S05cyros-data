@@ -1,0 +1,15 @@
+#!/bin/sh
+#
+# Mount the CyrOS data partition and move user state onto it, before the
+# network and the CyrOS services start.
+
+case "$1" in
+    start)
+        printf '[CyrOS] Data partition: '
+        /usr/bin/cyros-data setup
+        ;;
+    stop)
+        sync
+        ;;
+esac
+exit 0

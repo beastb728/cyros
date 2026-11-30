@@ -18,6 +18,7 @@ endef
 
 define CYROS_UI_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/cyros-ui $(TARGET_DIR)/usr/bin/cyros-ui
+	$(INSTALL) -D -m 0755 $(@D)/cyros-keyd $(TARGET_DIR)/usr/bin/cyros-keyd
 endef
 
 $(eval $(generic-package))
