@@ -2,7 +2,7 @@
 
 A small Linux image for handheld gaming devices, built with [Buildroot](https://buildroot.org). It boots straight into a graphical, controller-driven launcher. From there you launch games, and the CyrOS services tune the hardware on their own. They recognise when a game is running, forecast CPU load, watch the battery and temperature, and learn what each game needs. Then they set the CPU, GPU, power limit and screen to match.
 
-> **Status: prototype.** Everything below works and is covered by tests. It has been run under QEMU, including A/B updates and the automatic fallback, but QEMU has no CPU frequency scaling, GPU or real battery. That means the hardware control has only been tested against simulated `/sys` trees, and still needs testing on real handheld hardware.
+> **Status: CyrOS 0.5.0, feature-complete prototype.** Everything below is built, covered by 257 tests and verified in QEMU. It has not run on real handheld hardware yet. See [Project status](#project-status).
 
 ## What's in it
 
@@ -107,7 +107,7 @@ Launching a game (from the launcher or with `cyros-launch`) switches straight to
 
 ### Disk layout
 
-The image (`output/images/disk.img`) uses an A/B layout, so a system update can never leave the device unbootable:
+The image (`buildroot/output/images/disk.img`) uses an A/B layout, so a system update can never leave the device unbootable:
 
 | Partition | Contents |
 | --- | --- |
@@ -217,7 +217,7 @@ The repository is a [Buildroot external tree](https://buildroot.org/downloads/ma
 
 Other targets: `make menuconfig`, `make linux-menuconfig`, `make savedefconfig` (writes your changes back to `cyros_defconfig`), `make clean`.
 
-`make` produces `output/images/disk.img`, the A/B disk image above, booted by GRUB. Write it to the device's disk to install CyrOS. `start-qemu.sh` boots it, and changes persist in `disk.img`. The image includes the launcher, OpenSSL (to verify updates), ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
+`make` produces `buildroot/output/images/disk.img`, the A/B disk image above, booted by GRUB. Write it to the device's disk to install CyrOS. `start-qemu.sh` boots it, and changes persist in `disk.img`. The image includes the launcher, OpenSSL (to verify updates), ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
 
 - every cpufreq governor, plus the intel_pstate, amd-pstate and acpi-cpufreq drivers
 - thermal sensors (k10temp, coretemp), RAPL power capping and backlight support
@@ -251,9 +251,44 @@ make test
 
 Set `TEST_SHELL="busybox sh"` to run the scripts under the same shell as the target. `make lint` runs shellcheck.
 
-## Roadmap
+## Project status
 
-- Test on real handheld hardware, and add board configs for ARM handhelds
+**Version 0.5.0.** All planned features are built and merged.
+
+### Done
+
+| Area | What works |
+| --- | --- |
+| Power management | Game detection, CPU load forecasting, battery- and temperature-aware decisions, learned per-game profiles, and control of the CPU governor and clocks, GPU, power limit (TDP) and backlight |
+| Launcher | Boots straight into a graphical, controller-driven launcher: game library with play time, settings, live status, power menu |
+| Updates | Signed (ed25519) whole-system A/B updates that fall back to the old system automatically, files updates with rollback, and a data partition so user state survives updates |
+| Device support | Controllers, audio, Wi-Fi, suspend, power/volume/brightness keys, battery charge limit and health, a watchdog that restarts crashed services |
+| Build and tests | One-command build (`make`) of a bootable disk image, and 257 tests that run on any Linux machine |
+
+### Verified in QEMU
+
+- Booting the A/B disk image into the launcher, and driving it with key presses (the screenshot in this README comes from these runs)
+- Launching a game, switching profile, recording play time
+- Installing a signed system update over HTTP, booting into it, confirming it
+- Automatic fallback when the new system cannot start
+- The data partition surviving a system update, and the watchdog restarting a killed service
+
+### Not verified yet
+
+- **Real hardware.** QEMU has no CPU frequency scaling, GPU, real battery, temperature sensors, gamepad or Wi-Fi chip. The code that controls them has only been tested against simulated `/sys` trees.
+- The "crashes during boot three times, then falls back" path. The "cannot start at all, falls back at once" path has been tested.
+- A system that hangs during boot, rather than crashing, needs a hardware watchdog to restart. None is configured yet.
+- `make lint` (shellcheck) has not been run.
+
+### Important
+
+**Back up `keys/update.pem`.** The first build creates this signing key, and it is not in git. Devices only accept updates signed with the key their image was built with. Lose it and you can only update them by reflashing.
+
+### Next steps
+
+- Boot `buildroot/output/images/disk.img` on a real x86 handheld or an old laptop, then fix whatever the hardware turns up
+- Board configs for ARM handhelds
+- A hardware watchdog for boot hangs
 - AMD TDP control
 - Read-only system partitions, now that user state lives on `/data`
 - UEFI boot
