@@ -10,7 +10,7 @@
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
 INTERVAL="${CYROS_WATCHDOG_INTERVAL:-$WATCHDOG_INTERVAL}"
-WATCHED="cyros-telemetryd cyros-decisiond cyros-autoprofiled"
+WATCHED="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-keyd"
 MAX_RESTARTS=5
 WINDOW=600
 

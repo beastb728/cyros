@@ -2,7 +2,7 @@
 
 A small Linux image for handheld gaming devices, built with [Buildroot](https://buildroot.org). It boots straight into a graphical, controller-driven launcher. From there you launch games, and the CyrOS services tune the hardware on their own. They recognise when a game is running, forecast CPU load, watch the battery and temperature, and learn what each game needs. Then they set the CPU, GPU, power limit and screen to match.
 
-> **Status: prototype.** Everything below works and is covered by tests. It has been run under QEMU, which has no CPU frequency scaling, GPU or battery. That means the hardware control has only been tested against simulated `/sys` trees, and still needs testing on real handheld hardware.
+> **Status: prototype.** Everything below works and is covered by tests. It has been run under QEMU, including A/B updates and the automatic fallback, but QEMU has no CPU frequency scaling, GPU or real battery. That means the hardware control has only been tested against simulated `/sys` trees, and still needs testing on real handheld hardware.
 
 ## What's in it
 
@@ -105,18 +105,53 @@ SNES - Chrono Trigger | retroarch -L /usr/lib/libretro/snes9x_libretro.so "/game
 
 Launching a game (from the launcher or with `cyros-launch`) switches straight to the game's profile, records play time, and updates learned profiles when the game exits. The launcher hands the screen and controllers to the game and takes them back afterwards.
 
+### Disk layout
+
+The image (`output/images/disk.img`) uses an A/B layout, so a system update can never leave the device unbootable:
+
+| Partition | Contents |
+| --- | --- |
+| 1 boot | GRUB's config and its environment block, which records the slot to boot |
+| 2 system A | A complete system: kernel and root filesystem |
+| 3 system B | A second complete system |
+| 4 data | Everything you change, mounted at `/data` |
+
+At boot, `cyros-data` moves your state onto the data partition by bind-mounting it over the system. That covers `/etc/cyros` (settings, library, per-game profiles, current profile), `/var/lib/cyros` (learned profiles, play time, update state), saved Wi-Fi networks and `/root` (game saves). `/data/games` is there for game files. Files a new system version ships are copied over on its first boot, and your changes are never overwritten. `cyros-data status` shows usage.
+
 ### Updates
 
-`make bundle` builds `output/cyros-update-<version>.tar`, which holds the CyrOS scripts, the launcher, a manifest and a checksum. On the device:
+There are two kinds of update bundle, and `cyros-update install` handles both:
+
+| Bundle | Built with | What it does |
+| --- | --- | --- |
+| System | `make system-bundle` → `output/cyros-system-<version>.tar` | Writes a whole new system (kernel included) to the slot you are *not* running, then reads it back to verify it. The next boot tries it. Once its services have run for 20 s, it is marked good and becomes the default. If it crashes or hangs during boot three times, GRUB goes back to the old slot by itself. If GRUB can't even load its kernel, the old slot boots straight away. Either way, `cyros-update status` reports what happened. |
+| Files | `make bundle` → `output/cyros-update-<version>.tar` | Replaces CyrOS's own scripts and launcher on the running system, and saves the old ones for `cyros-update rollback`. |
 
 ```bash
-cyros-update install /path/to/cyros-update-0.4.0.tar      # or an http(s):// URL
-cyros-update install https://example.com/cyros-update-0.4.0.tar --sha256 <hash>
-cyros-update rollback                                      # back to the previous version
-cyros-update status
+cyros-update install /path/to/cyros-system-0.5.0.tar --reboot   # or an http(s):// URL
+cyros-update status          # version, running slot, the other slot's version, pending trial
+cyros-update switch-slot     # boot the other slot (also a trial, with the same fallback)
+cyros-update rollback        # undo the last files update
 ```
 
-The payload checksum is verified before anything changes, and the replaced files are saved for rollback. Your `cyros.conf`, library, per-game profiles and current profile are never overwritten. The checksum inside a bundle only catches corruption. Pass `--sha256` with the hash printed by `make bundle` to check you got the bundle you meant to.
+**Signing.** The first build creates an ed25519 key pair in `keys/` (not in git; `scripts/make-keys.sh` makes one by hand). The public key goes into the image. `make bundle` and `make system-bundle` sign every bundle, and the device refuses a bundle unless:
+
+- its signature matches the image's key (unsigned bundles need `--allow-unsigned`)
+- every file matches the signed checksums
+- it carries no file the checksums don't cover
+
+Back up `keys/update.pem`: devices only accept updates signed with the key their image was built with. `--sha256 <hash>` additionally pins the exact bundle you expect.
+
+### Hardware buttons
+
+`cyros-keyd` handles the device's own keys, whether the launcher or a game is in front:
+
+| Key | Action |
+| --- | --- |
+| Power, short press | Suspend (`POWER_BUTTON=suspend\|poweroff\|ignore`). The press that wakes the device is ignored |
+| Power, held 3 s | Power off (`POWER_LONG_PRESS`, 0 to disable) |
+| Volume up / down, mute | Volume, repeating while held |
+| Brightness up / down | Screen brightness |
 
 ### Battery care
 
@@ -127,6 +162,7 @@ Set `CHARGE_LIMIT=80` in `cyros.conf`, or run `cyros-battery --limit 80`, to sto
 | Command | What it does |
 | --- | --- |
 | `cyros-ui` | Graphical launcher (starts on the built-in display) |
+| `cyros-keyd` | Power, volume and brightness key daemon (a service) |
 | `cyros-menu` | Text menu for everything below |
 | `cyros-games` | Game library with play time |
 | `cyros-launch <number\|name>` | Start a game from the library |
@@ -136,7 +172,8 @@ Set `CHARGE_LIMIT=80` in `cyros.conf`, or run `cyros-battery --limit 80`, to sto
 | `cyros-applyprofile [profile]` | Apply a profile (default: the active one) to the hardware |
 | `cyros-classify [cpu%]` | Print the current workload class |
 | `cyros-battery [--limit N\|off]` | Charge, state, power draw, time remaining, health; set a charge limit |
-| `cyros-update status\|install\|rollback` | Install update bundles, roll back |
+| `cyros-update status\|install\|rollback\|switch-slot` | Install signed system or files updates, roll back, switch slots |
+| `cyros-data [status]` | Data partition usage |
 | `cyros-thermal` | Every thermal zone and cooling device |
 | `cyros-brightness [0-100\|up\|down]` | Screen brightness |
 | `cyros-volume [0-100\|up\|down\|mute\|unmute]` | Master volume (ALSA) |
@@ -152,12 +189,14 @@ Services can be controlled with `/etc/init.d/S99cyros start|stop|restart|status`
 
 | Path | Contents |
 | --- | --- |
-| `/etc/cyros/cyros.conf` | Thresholds, intervals, TDP and brightness per profile, charge limit, login, launcher dimming |
+| `/etc/cyros/cyros.conf` | Thresholds, intervals, TDP and brightness per profile, charge limit, login, launcher dimming, power button |
+| `/data` | The data partition: everything below that you change lives here (A/B image) |
+| `/usr/share/cyros/` | `version` and the update signing key `update.pub` (part of the system) |
 | `/etc/cyros/library.conf` | Game library |
 | `/etc/cyros/game-profiles.conf` | Your per-game profiles (override learned ones) |
 | `/etc/cyros/games.conf` | Process names treated as games |
 | `/etc/cyros/default_profile`, `/etc/cyros/mode` | Active profile and `auto`/`manual` (persist) |
-| `/var/lib/cyros/` | `learned-profiles`, `playtime`, `benchmark.log`, `update/` rollback data (persist) |
+| `/var/lib/cyros/` | `learned-profiles`, `playtime`, `benchmark.log`, `update/` state (persist) |
 | `/run/cyros/` | Live state: recommendation, reason, class, cpu, predicted, battery, temp, applied, pid files |
 | `/var/log/cyros/` | `telemetry.log`, `decisions.csv`, `profile.log`, `cyros.log` (RAM-backed) |
 
@@ -168,7 +207,8 @@ git clone --recursive https://github.com/beastb728/cyros.git
 cd cyros
 make          # configures Buildroot with board/cyros/configs/cyros_defconfig and builds
 make run      # boots the image in QEMU in this terminal
-make bundle   # builds an update bundle for cyros-update
+make bundle          # signed files update bundle
+make system-bundle   # signed whole-system bundle for the A/B slots
 ```
 
 The repository is a [Buildroot external tree](https://buildroot.org/downloads/manual/manual.html#outside-br-custom) (`external.desc`, `Config.in`, `external.mk`), and the top-level Makefile passes `BR2_EXTERNAL` for you. The launcher's source is in [`src/ui`](src/ui) and is built by the `cyros-ui` package in [`package/cyros-ui`](package/cyros-ui).
@@ -177,12 +217,13 @@ The repository is a [Buildroot external tree](https://buildroot.org/downloads/ma
 
 Other targets: `make menuconfig`, `make linux-menuconfig`, `make savedefconfig` (writes your changes back to `cyros_defconfig`), `make clean`.
 
-The image includes the launcher, ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
+`make` produces `output/images/disk.img`, the A/B disk image above, booted by GRUB. Write it to the device's disk to install CyrOS. `start-qemu.sh` boots it, and changes persist in `disk.img`. The image includes the launcher, OpenSSL (to verify updates), ALSA utilities, evtest, wpa_supplicant, iw and the wireless regulatory database. The kernel is Buildroot's QEMU x86_64 config plus [`board/cyros/linux.fragment`](board/cyros/linux.fragment), which adds:
 
 - every cpufreq governor, plus the intel_pstate, amd-pstate and acpi-cpufreq drivers
 - thermal sensors (k10temp, coretemp), RAPL power capping and backlight support
 - suspend to RAM and ACPI battery support
 - a framebuffer (`/dev/fb0`) on top of the DRM driver for the launcher
+- NVMe, eMMC/SD and SATA storage
 - controller drivers: Xbox, PlayStation, Nintendo, Steam and generic HID, with rumble and uinput
 - HDA and USB audio
 - the Wi-Fi stack with iwlwifi, rtw88, rtw89 and ath11k drivers
@@ -195,7 +236,7 @@ Wi-Fi firmware is device-specific and not included. Add the matching `BR2_PACKAG
 make test
 ```
 
-[`tests/run.sh`](tests/run.sh) builds the launcher for the host and runs every script against fake `/proc`, `/sys` and `/etc` trees. The launcher has a `--render` mode that draws a frame to a PPM file and prints the commands it would run, so its navigation is tested too. There are 192 tests covering:
+[`tests/run.sh`](tests/run.sh) builds the launcher for the host and runs every script against fake `/proc`, `/sys` and `/etc` trees. The launcher has a `--render` mode that draws a frame to a PPM file and prints the commands it would run, so its navigation is tested too. There are 257 tests covering:
 
 - CPU accounting, battery and thermal parsing, the forecast and the decision policy
 - configuration overrides, game detection, per-game and learned profiles
@@ -204,6 +245,9 @@ make test
 - the input, power, Wi-Fi and reporting tools, and the charge limit
 - launcher navigation, actions and rendering
 - update bundles: install, checksum and hash refusal, keeping user config, rollback
+- signatures: unsigned, wrong-key, tampered and extra-file bundles are refused
+- A/B: disk discovery, the GRUB environment block, writing and verifying the inactive slot, confirming a trial, recording a fallback, switching slots
+- the data partition (first boot, keeping user changes, new files from an update) and the button daemon
 
 Set `TEST_SHELL="busybox sh"` to run the scripts under the same shell as the target. `make lint` runs shellcheck.
 
@@ -211,5 +255,6 @@ Set `TEST_SHELL="busybox sh"` to run the scripts under the same shell as the tar
 
 - Test on real handheld hardware, and add board configs for ARM handhelds
 - AMD TDP control
-- Signed updates, and A/B root filesystems for full-image updates
+- Read-only system partitions, now that user state lives on `/data`
+- UEFI boot
 - Box art and game metadata in the launcher

@@ -10,6 +10,7 @@ CYROS_ETC="${CYROS_ETC:-/etc/cyros}"
 CYROS_RUN="${CYROS_RUN:-/run/cyros}"
 CYROS_LIB="${CYROS_LIB:-/var/lib/cyros}"
 CYROS_LOG="${CYROS_LOG:-/var/log/cyros}"
+CYROS_SHARE="${CYROS_SHARE:-/usr/share/cyros}"   # read-only system files
 
 CYROS_PROFILES="performance balanced powersave"
 
@@ -43,6 +44,10 @@ TDP_POWERSAVE=
 
 # shellcheck disable=SC1091
 [ -r "$CYROS_ETC/cyros.conf" ] && . "$CYROS_ETC/cyros.conf"
+
+cyros_version() {
+    cyros_read "$CYROS_SHARE/version" unknown
+}
 
 cyros_init_dirs() {
     mkdir -p "$CYROS_RUN" "$CYROS_LIB" "$CYROS_LOG" 2>/dev/null || true
@@ -210,7 +215,7 @@ cyros_mode() {
 
 # --- services -------------------------------------------------------------
 
-CYROS_DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-watchdogd"
+CYROS_DAEMONS="cyros-telemetryd cyros-decisiond cyros-autoprofiled cyros-keyd cyros-watchdogd"
 
 cyros_daemon_running() {
     _pid=$(cyros_read "$CYROS_RUN/$1.pid" "")
@@ -335,4 +340,115 @@ cyros_decide() {
 cyros_urgent_reason() {
     case "$1" in battery-critical|thermal-critical) return 0 ;; esac
     return 1
+}
+
+# --- disk layout and A/B slots ---------------------------------------------
+# The CyrOS disk image has four partitions on one disk:
+#   1 boot (GRUB config and environment)   2 system A   3 system B   4 data
+# GRUB passes the slot it booted as cyros.slot=A|B on the kernel command line.
+
+CYROS_DEV="${CYROS_DEV:-/dev}"
+
+# Print the slot this system booted from (A or B), or "none".
+cyros_booted_slot() {
+    [ -r "$CYROS_PROC/cmdline" ] || { echo none; return; }
+    _s=$(tr ' ' '\n' < "$CYROS_PROC/cmdline" 2>/dev/null | sed -n 's/^cyros\.slot=//p' | head -1)
+    case "$_s" in A|B) echo "$_s" ;; *) echo none ;; esac
+}
+
+cyros_other_slot() {
+    [ "$1" = A ] && echo B || echo A
+}
+
+# Partition number of a slot.
+cyros_slot_part() {
+    [ "$1" = A ] && echo 2 || echo 3
+}
+
+# Print the name of the disk holding the root filesystem (e.g. vda).
+cyros_disk() {
+    _mm=$(awk '$5 == "/" { print $3; exit }' "$CYROS_PROC/self/mountinfo" 2>/dev/null)
+    [ -n "$_mm" ] && [ -e "$CYROS_SYS/dev/block/$_mm" ] || return 1
+    _path=$(cd -P "$CYROS_SYS/dev/block/$_mm" 2>/dev/null && pwd) || return 1
+    basename "$(dirname "$_path")"
+}
+
+# Print the device node of partition $1 on the root disk.
+cyros_part_dev() {
+    _disk=$(cyros_disk) || return 1
+    for _p in "$CYROS_SYS/block/$_disk/$_disk"*; do
+        [ "$(cyros_read "$_p/partition")" = "$1" ] || continue
+        echo "$CYROS_DEV/$(basename "$_p")"
+        return 0
+    done
+    return 1
+}
+
+# Size of partition $1 in bytes.
+cyros_part_size() {
+    _disk=$(cyros_disk) || return 1
+    for _p in "$CYROS_SYS/block/$_disk/$_disk"*; do
+        [ "$(cyros_read "$_p/partition")" = "$1" ] || continue
+        echo $(( $(cyros_read "$_p/size" 0) * 512 ))
+        return 0
+    done
+    return 1
+}
+
+# --- GRUB environment block -----------------------------------------------
+# The boot partition holds /boot/grub/grubenv: exactly 1024 bytes, a
+# header line, "key=value" lines and '#' padding. CYROS_BOOTENV points
+# at the file directly (tests, or a boot partition mounted elsewhere).
+
+cyros_bootenv_path() {
+    if [ -n "${CYROS_BOOTENV:-}" ]; then
+        echo "$CYROS_BOOTENV"
+        return 0
+    fi
+    _mnt="$CYROS_RUN/bootpart"
+    if ! mountpoint -q "$_mnt" 2>/dev/null; then
+        _dev=$(cyros_part_dev 1) || return 1
+        mkdir -p "$_mnt"
+        mount -t ext2 "$_dev" "$_mnt" 2>/dev/null || mount "$_dev" "$_mnt" || return 1
+    fi
+    echo "$_mnt/boot/grub/grubenv"
+}
+
+cyros_bootenv_close() {
+    [ -n "${CYROS_BOOTENV:-}" ] && return 0
+    sync
+    mountpoint -q "$CYROS_RUN/bootpart" 2>/dev/null && umount "$CYROS_RUN/bootpart"
+    return 0
+}
+
+cyros_env_get() {
+    _f=$(cyros_bootenv_path) || return 1
+    sed -n "s/^$1=//p" "$_f" 2>/dev/null | head -1
+}
+
+# cyros_env_set key=value ... (an empty value removes the key)
+cyros_env_set() {
+    _f=$(cyros_bootenv_path) || return 1
+    _new="$_f.new.$$"
+    {
+        echo "# GRUB Environment Block"
+        # keep the keys we are not changing
+        grep -v '^#' "$_f" 2>/dev/null | grep '=' | while IFS= read -r _line; do
+            _k=${_line%%=*}
+            _keep=1
+            for _a in "$@"; do [ "${_a%%=*}" = "$_k" ] && _keep=0; done
+            [ "$_keep" -eq 1 ] && echo "$_line"
+        done
+        for _a in "$@"; do
+            [ -n "${_a#*=}" ] && echo "$_a"
+        done
+    } > "$_new"
+    _size=$(wc -c < "$_new")
+    if [ "$_size" -gt 1024 ]; then
+        rm -f "$_new"
+        return 1
+    fi
+    head -c $((1024 - _size)) /dev/zero | tr '\0' '#' >> "$_new"
+    cat "$_new" > "$_f" && rm -f "$_new"
+    sync
 }

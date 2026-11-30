@@ -4,7 +4,9 @@
 #   make run        boot the image in QEMU on this terminal
 #   make test       run the shell test suite on the host
 #   make lint       shellcheck every CyrOS script
-#   make bundle     build an update bundle in output/ (cyros-update install)
+#   make bundle     build a signed files update bundle in output/
+#   make system-bundle  build a signed whole-system bundle for the A/B slots
+#   make keys       create the update signing key (the build does this too)
 #   make menuconfig / linux-menuconfig / clean / distclean
 
 BUILDROOT     := buildroot
@@ -17,9 +19,10 @@ SCRIPTS       := $(wildcard board/cyros/overlay/usr/bin/*) \
                  board/cyros/overlay/etc/profile.d/cyros.sh \
                  board/cyros/overlay/usr/lib/cyros/autologin \
                  board/cyros/post-build.sh board/cyros/post-image.sh \
-                 scripts/make-bundle.sh tests/run.sh
+                 board/cyros/overlay/etc/init.d/S05cyros-data \
+                 scripts/make-bundle.sh scripts/make-keys.sh tests/run.sh
 
-.PHONY: all build config bundle menuconfig linux-menuconfig savedefconfig run test lint clean distclean
+.PHONY: all build config bundle system-bundle keys menuconfig linux-menuconfig savedefconfig run test lint clean distclean
 
 all: build
 
@@ -51,6 +54,12 @@ test:
 
 bundle:
 	sh scripts/make-bundle.sh output
+
+system-bundle:
+	sh scripts/make-bundle.sh --system output
+
+keys:
+	sh scripts/make-keys.sh
 
 lint:
 	shellcheck -s sh -e SC1090,SC1091,SC2086 $(SCRIPTS)

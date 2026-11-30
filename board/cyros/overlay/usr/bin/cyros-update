@@ -1,28 +1,45 @@
 #!/bin/sh
 #
 # cyros-update status
-# cyros-update install <bundle.tar | http(s)://.../bundle.tar> [--sha256 HASH] [--force]
-# cyros-update rollback
+# cyros-update install <bundle.tar | http(s)://...> [--sha256 HASH] [--force]
+#                      [--reboot] [--allow-unsigned]
+# cyros-update rollback          undo the last files update
+# cyros-update switch-slot       boot the other system slot from now on
+# cyros-update mark-good [--wait] confirm the running slot (run at boot;
+#                                --wait first waits 20 s for the services)
 #
-# Installs a CyrOS update bundle (made with `make bundle`). The payload
-# checksum is verified before anything is touched; --sha256 also checks
-# the whole bundle against a hash you got from a trusted place (the
-# bundle's own checksum only guards against corruption). The files being
-# replaced are saved first, so `cyros-update rollback` restores the
-# previous version. Your configuration files are never overwritten.
+# Installs bundles made with `make bundle` (files) or `make system-bundle`
+# (a whole system image). Before anything changes:
+#
+#   - the ed25519 signature of the bundle's checksums is checked against
+#     /usr/share/cyros/update.pub (unsigned bundles are refused when the
+#     image has a key, unless --allow-unsigned)
+#   - every file is checked against those checksums
+#   - with --sha256, the whole bundle is checked against a hash you got
+#     from a trusted place
+#
+# Files bundles replace CyrOS's own files on the running system and save
+# the old ones for `rollback`; your settings are never touched.
+#
+# System bundles are written to the inactive A/B slot and verified by
+# reading them back. The next boot tries the new slot; once it has booted
+# and the CyrOS services run, `mark-good` makes it the default. If it
+# fails to boot three times, GRUB goes back to the old slot by itself.
 
 . "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
 
 ROOT="${CYROS_ROOT:-}"
 INIT="${CYROS_INIT:-/etc/init.d/S99cyros}"
+PUBKEY="${CYROS_PUBKEY:-$ROOT/usr/share/cyros/update.pub}"
 STATE="$CYROS_LIB/update"
-VERSION_FILE="$ROOT/etc/cyros/version"
+VERSION_FILE="$ROOT/usr/share/cyros/version"
 
 cyros_init_dirs
 mkdir -p "$STATE"
 
 die() {
     echo "cyros-update: $*" >&2
+    cyros_bootenv_close 2>/dev/null
     exit 1
 }
 
@@ -35,29 +52,169 @@ restart_services() {
     return 0
 }
 
+# Version installed in the other slot, by mounting it read-only.
+other_slot_version() {
+    _dev=$(cyros_part_dev "$(cyros_slot_part "$1")") || { echo unknown; return; }
+    _mnt="$CYROS_RUN/otherslot"
+    mkdir -p "$_mnt"
+    if mount -o ro "$_dev" "$_mnt" 2>/dev/null; then
+        cyros_read "$_mnt/usr/share/cyros/version" "$(cyros_read "$_mnt/etc/cyros/version" unknown)"
+        umount "$_mnt"
+    else
+        echo "empty or unreadable"
+    fi
+}
+
 status() {
     echo "===== CyrOS Update ====="
     echo "Version   : $(current_version)"
+    SLOT=$(cyros_booted_slot)
+    if [ "$SLOT" != none ]; then
+        OTHER=$(cyros_other_slot "$SLOT")
+        echo "Slot      : $SLOT (running); $OTHER has $(other_slot_version "$OTHER")"
+        TRY=$(cyros_env_get try_slot)
+        if [ -n "$TRY" ]; then
+            echo "Pending   : slot $TRY on trial, $(cyros_env_get try_left) boot attempts left"
+        fi
+        cyros_bootenv_close
+    fi
     echo "Updated   : $(cyros_read "$STATE/last" never)"
     if [ -f "$STATE/rollback.tar.gz" ]; then
         echo "Rollback  : available (to $(cyros_read "$STATE/rollback.version" unknown))"
     else
         echo "Rollback  : not available"
     fi
+    if [ -f "$PUBKEY" ]; then
+        echo "Signing   : bundles must be signed with this image's key"
+    else
+        echo "Signing   : no key in this image; signatures are not checked"
+    fi
+    [ -s "$STATE/last_failure" ] && echo "Failure   : $(cat "$STATE/last_failure")"
+    return 0
+}
+
+# Check signature and checksums of an unpacked bundle in $1.
+verify() {
+    _b=$1
+    [ -f "$_b/manifest" ] || die "not a CyrOS update bundle (missing manifest)"
+    if [ ! -f "$_b/checksums" ]; then
+        # CyrOS 0.4 bundles: payload checksum only, never signed
+        [ -f "$_b/payload.sha256" ] || die "not a CyrOS update bundle (missing checksums)"
+        if [ -f "$PUBKEY" ] && [ "$ALLOW_UNSIGNED" -eq 0 ]; then
+            die "bundle is not signed (use --allow-unsigned to install it anyway)"
+        fi
+        (cd "$_b" && sha256sum -c payload.sha256 >/dev/null 2>&1) || die "payload is corrupt (checksum mismatch)"
+        return 0
+    fi
+    if [ -f "$PUBKEY" ]; then
+        if [ -f "$_b/checksums.sig" ]; then
+            openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin \
+                -in "$_b/checksums" -sigfile "$_b/checksums.sig" >/dev/null 2>&1 ||
+                die "bad signature: this bundle was not signed with this device's key"
+        elif [ "$ALLOW_UNSIGNED" -eq 0 ]; then
+            die "bundle is not signed (use --allow-unsigned to install it anyway)"
+        fi
+    fi
+    (cd "$_b" && sha256sum -c checksums >/dev/null 2>&1) || die "bundle is corrupt (checksum mismatch)"
+    # Every file the bundle carries must be covered by the checksums.
+    for _f in "$_b"/*; do
+        _n=$(basename "$_f")
+        case "$_n" in checksums|checksums.sig|payload.sha256) continue ;; esac
+        grep -q "  $_n\$" "$_b/checksums" || die "bundle contains an unchecked file: $_n"
+    done
+}
+
+install_files() {
+    B=$1
+    NEW=$2
+    OLD=$(current_version)
+
+    # Save the files the update will replace, and note the ones it adds.
+    gunzip -c "$B/payload.tar.gz" | tar tf - | sed -n 's#^\./##p' | grep -v '/$' > "$WORK/files" ||
+        die "cannot read the payload"
+    : > "$WORK/existing"
+    : > "$WORK/added"
+    while read -r f; do
+        if [ -e "$ROOT/$f" ]; then echo "$f" >> "$WORK/existing"; else echo "$f" >> "$WORK/added"; fi
+    done < "$WORK/files"
+    if [ -s "$WORK/existing" ]; then
+        (cd "$ROOT/" && tar cf - $(cat "$WORK/existing")) | gzip > "$WORK/rollback.tar.gz" ||
+            die "cannot back up the current files"
+    else
+        : | gzip > "$WORK/rollback.tar.gz"
+    fi
+
+    echo "Updating CyrOS $OLD -> $NEW"
+    restart_services stop
+    if ! gunzip -c "$B/payload.tar.gz" | (cd "$ROOT/" && tar xf -); then
+        echo "Install failed; restoring the previous files" >&2
+        gunzip -c "$WORK/rollback.tar.gz" | (cd "$ROOT/" && tar xf -)
+        restart_services start
+        exit 1
+    fi
+    mv -f "$WORK/rollback.tar.gz" "$STATE/rollback.tar.gz"
+    mv -f "$WORK/added" "$STATE/rollback.added"
+    cyros_write "$STATE/rollback.version" "$OLD"
+    cyros_write "$STATE/last" "$(cyros_timestamp) ($OLD -> $NEW)"
+    sync
+    restart_services start
+    cyros_log "updated $OLD -> $NEW"
+    echo "CyrOS $NEW installed. Undo with: cyros-update rollback"
+}
+
+install_system() {
+    B=$1
+    NEW=$2
+    SLOT=$(cyros_booted_slot)
+    [ "$SLOT" != none ] || die "this device does not use the A/B disk layout; install a files bundle instead"
+    TARGET=$(cyros_other_slot "$SLOT")
+    PART=$(cyros_slot_part "$TARGET")
+    DEV=$(cyros_part_dev "$PART") || die "cannot find the partition for slot $TARGET"
+    SIZE=$(sed -n 's/^IMAGE_SIZE=//p' "$B/manifest")
+    SHA=$(sed -n 's/^IMAGE_SHA256=//p' "$B/manifest")
+    [ -n "$SIZE" ] && [ -n "$SHA" ] || die "manifest is missing the image size or checksum"
+    case "$SIZE" in *[!0-9]*) die "bad image size in manifest" ;; esac
+    PSIZE=$(cyros_part_size "$PART" 2>/dev/null || echo 0)
+    if [ "$PSIZE" -gt 0 ] && [ "$SIZE" -gt "$PSIZE" ]; then
+        die "image ($SIZE bytes) is larger than slot $TARGET ($PSIZE bytes)"
+    fi
+
+    echo "Writing CyrOS $NEW to slot $TARGET ($DEV)"
+    # Make sure an interrupted write can never be booted.
+    cyros_env_set try_slot= try_left= || die "cannot update the boot environment"
+    gunzip -c "$B/rootfs.ext2.gz" | dd of="$DEV" bs=1M conv=fsync 2>/dev/null ||
+        die "writing slot $TARGET failed"
+    sync
+    echo "Verifying slot $TARGET"
+    GOT=$(dd if="$DEV" bs=1024 count=$((SIZE / 1024)) 2>/dev/null | sha256sum | cut -d' ' -f1)
+    [ "$GOT" = "$SHA" ] || die "slot $TARGET does not match the image after writing (got $GOT)"
+
+    cyros_env_set slot="$SLOT" try_slot="$TARGET" try_left=3 boot_failed= ||
+        die "cannot update the boot environment"
+    cyros_bootenv_close
+    cyros_write "$STATE/last" "$(cyros_timestamp) ($(current_version) -> $NEW, slot $TARGET)"
+    rm -f "$STATE/last_failure"
+    cyros_log "installed $NEW to slot $TARGET; trying it on next boot"
+    echo "CyrOS $NEW is in slot $TARGET. It starts on the next boot; if it fails"
+    echo "to boot three times, CyrOS goes back to slot $SLOT automatically."
 }
 
 install_bundle() {
     SRC=""
     HASH=""
     FORCE=0
+    REBOOT=0
+    ALLOW_UNSIGNED=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            --sha256) HASH=$2; shift 2 ;;
+            --sha256) HASH=${2:-}; shift 2 ;;
             --force) FORCE=1; shift ;;
+            --reboot) REBOOT=1; shift ;;
+            --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
             *) SRC=$1; shift ;;
         esac
     done
-    [ -n "$SRC" ] || die "usage: cyros-update install <bundle> [--sha256 HASH] [--force]"
+    [ -n "$SRC" ] || die "usage: cyros-update install <bundle> [--sha256 HASH] [--force] [--reboot]"
 
     WORK=$(mktemp -d "${TMPDIR:-/tmp}/cyros-update.XXXXXX") || die "cannot create a work directory"
     trap 'rm -rf "$WORK"' EXIT
@@ -80,54 +237,35 @@ install_bundle() {
 
     mkdir "$WORK/b"
     (cd "$WORK/b" && tar xf ../bundle.tar) 2>/dev/null || die "not a CyrOS update bundle"
-    for f in manifest payload.tar.gz payload.sha256; do
-        [ -f "$WORK/b/$f" ] || die "not a CyrOS update bundle (missing $f)"
-    done
-    (cd "$WORK/b" && sha256sum -c payload.sha256 >/dev/null 2>&1) || die "payload is corrupt (checksum mismatch)"
+    verify "$WORK/b"
 
+    TYPE=$(sed -n 's/^TYPE=//p' "$WORK/b/manifest")
     NEW=$(sed -n 's/^VERSION=//p' "$WORK/b/manifest")
-    OLD=$(current_version)
     [ -n "$NEW" ] || die "manifest has no version"
-    if [ "$NEW" = "$OLD" ] && [ "$FORCE" -eq 0 ]; then
+    if [ "$NEW" = "$(current_version)" ] && [ "$FORCE" -eq 0 ]; then
         echo "CyrOS $NEW is already installed (use --force to reinstall)"
         exit 0
     fi
 
-    # Save the files the update will replace, and note the ones it adds.
-    gunzip -c "$WORK/b/payload.tar.gz" | tar tf - | sed -n 's#^\./##p' | grep -v '/$' > "$WORK/files" ||
-        die "cannot read the payload"
-    : > "$WORK/existing"
-    : > "$WORK/added"
-    while read -r f; do
-        if [ -e "$ROOT/$f" ]; then echo "$f" >> "$WORK/existing"; else echo "$f" >> "$WORK/added"; fi
-    done < "$WORK/files"
-    if [ -s "$WORK/existing" ]; then
-        (cd "$ROOT/" && tar cf - $(cat "$WORK/existing")) | gzip > "$WORK/rollback.tar.gz" ||
-            die "cannot back up the current files"
-    else
-        : | gzip > "$WORK/rollback.tar.gz"
-    fi
-
-    echo "Updating CyrOS $OLD -> $NEW"
-    restart_services stop
-    if ! gunzip -c "$WORK/b/payload.tar.gz" | (cd "$ROOT/" && tar xf -); then
-        echo "Install failed; restoring the previous files" >&2
-        gunzip -c "$WORK/rollback.tar.gz" | (cd "$ROOT/" && tar xf -)
-        restart_services start
-        exit 1
-    fi
-    mv -f "$WORK/rollback.tar.gz" "$STATE/rollback.tar.gz"
-    mv -f "$WORK/added" "$STATE/rollback.added"
-    cyros_write "$STATE/rollback.version" "$OLD"
-    cyros_write "$STATE/last" "$(cyros_timestamp) ($OLD -> $NEW)"
-    sync
-    restart_services start
-    cyros_log "updated $OLD -> $NEW"
-    echo "CyrOS $NEW installed. Undo with: cyros-update rollback"
+    case "${TYPE:-files}" in
+        files)
+            [ -f "$WORK/b/payload.tar.gz" ] || die "not a CyrOS update bundle (missing payload)"
+            install_files "$WORK/b" "$NEW"
+            ;;
+        system)
+            [ -f "$WORK/b/rootfs.ext2.gz" ] || die "not a CyrOS update bundle (missing image)"
+            install_system "$WORK/b" "$NEW"
+            if [ "$REBOOT" -eq 1 ]; then
+                echo "Rebooting"
+                cyros-power reboot
+            fi
+            ;;
+        *) die "unknown bundle type: $TYPE" ;;
+    esac
 }
 
 rollback() {
-    [ -f "$STATE/rollback.tar.gz" ] || die "no previous version to roll back to"
+    [ -f "$STATE/rollback.tar.gz" ] || die "no files update to undo (cyros-update switch-slot boots the other system slot)"
     TO=$(cyros_read "$STATE/rollback.version" unknown)
     FROM=$(current_version)
     echo "Rolling back CyrOS $FROM -> $TO"
@@ -146,9 +284,59 @@ rollback() {
     echo "CyrOS $TO restored"
 }
 
+switch_slot() {
+    SLOT=$(cyros_booted_slot)
+    [ "$SLOT" != none ] || die "this device does not use the A/B disk layout"
+    OTHER=$(cyros_other_slot "$SLOT")
+    # A trial boot, like an update: if the other slot does not boot, GRUB
+    # comes back here after three attempts.
+    cyros_env_set slot="$SLOT" try_slot="$OTHER" try_left=3 boot_failed= || die "cannot update the boot environment"
+    cyros_bootenv_close
+    cyros_log "switching to slot $OTHER on next boot"
+    echo "Slot $OTHER boots next (back to $SLOT automatically if it fails). Reboot to switch."
+}
+
+mark_good() {
+    SLOT=$(cyros_booted_slot)
+    [ "$SLOT" != none ] || return 0
+    if [ "${1:-}" = "--wait" ]; then
+        # Only a system whose services came up and stayed up is good.
+        sleep "${CYROS_MARK_GOOD_DELAY:-20}"
+        for D in cyros-decisiond cyros-autoprofiled; do
+            cyros_daemon_running "$D" || { cyros_log "slot $SLOT not confirmed: $D is not running"; return 1; }
+        done
+    fi
+    cyros_write "$CYROS_RUN/slot" "$SLOT"
+    TRY=$(cyros_env_get try_slot)
+    FAILED=$(cyros_env_get boot_failed)
+    if [ -n "$FAILED" ]; then
+        MSG="the system in slot $FAILED failed to boot 3 times; went back to slot $SLOT"
+        echo "$(cyros_timestamp) $MSG" > "$STATE/last_failure"
+        cyros_log "$MSG"
+        cyros_env_set boot_failed= || true
+    fi
+    if [ -n "$TRY" ] && [ "$TRY" != "$SLOT" ]; then
+        # GRUB booted the fallback entry: the trial slot could not even start.
+        MSG="the system in slot $TRY could not be started; went back to slot $SLOT"
+        echo "$(cyros_timestamp) $MSG" > "$STATE/last_failure"
+        cyros_log "$MSG"
+        cyros_env_set slot="$SLOT" try_slot= try_left= || true
+    elif [ "$TRY" = "$SLOT" ]; then
+        cyros_env_set slot="$SLOT" try_slot= try_left= || die "cannot update the boot environment"
+        cyros_log "slot $SLOT booted fine; it is now the default"
+        echo "Slot $SLOT confirmed"
+    elif [ "$(cyros_env_get slot)" != "$SLOT" ] && [ -z "$TRY" ]; then
+        # Booted from a slot GRUB fell back to: make it the default.
+        cyros_env_set slot="$SLOT" || true
+    fi
+    cyros_bootenv_close
+}
+
 case "$1" in
     status|"") status ;;
     install) shift; install_bundle "$@" ;;
     rollback) rollback ;;
-    *) sed -n '3,5s/^# //p' "$0"; exit 1 ;;
+    switch-slot) switch_slot ;;
+    mark-good) shift; mark_good "$@" ;;
+    *) sed -n '3,9s/^# //p' "$0"; exit 1 ;;
 esac
