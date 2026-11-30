@@ -45,7 +45,7 @@ new_system() {
     S="$WORK/sys-$N"
     mkdir -p "$S/proc" "$S/sys/class/power_supply" "$S/sys/devices/system/cpu/cpufreq" \
              "$S/etc" "$S/run" "$S/lib" "$S/log"
-    export CYROS_PROC="$S/proc" CYROS_SYS="$S/sys" CYROS_ETC="$S/etc" \
+    export CYROS_SHARE="$S/share" CYROS_PROC="$S/proc" CYROS_SYS="$S/sys" CYROS_ETC="$S/etc" \
            CYROS_RUN="$S/run" CYROS_LIB="$S/lib" CYROS_LOG="$S/log"
     cp "$OVERLAY/etc/cyros/games.conf" "$S/etc/"
     echo balanced > "$S/etc/default_profile"
@@ -479,11 +479,16 @@ echo "== post-build"
 TD="$WORK/target"
 mkdir -p "$TD/etc"
 printf '::sysinit:/bin/mount -a\nconsole::respawn:/sbin/getty -L  console 0 vt100 # GENERIC_SERIAL\ntty1::respawn:/sbin/getty -L  tty1 0 vt100 # QEMU graphical window\n' > "$TD/etc/inittab"
-TARGET_DIR="$TD" sh "$ROOT/board/cyros/post-build.sh"
+export CYROS_KEYS_DIR="$WORK/buildkeys"
+TARGET_DIR="$TD" sh "$ROOT/board/cyros/post-build.sh" >/dev/null
 expect_eq "one tty1 entry" 1 "$(grep -c '^tty1::' "$TD/etc/inittab")"
 expect_match "tty1 autologin" "getty -L -n -l /usr/lib/cyros/autologin 0 tty1" "$(cat "$TD/etc/inittab")"
-TARGET_DIR="$TD" sh "$ROOT/board/cyros/post-build.sh"
+TARGET_DIR="$TD" sh "$ROOT/board/cyros/post-build.sh" >/dev/null
 expect_eq "post-build is idempotent" 1 "$(grep -c '^tty1::' "$TD/etc/inittab")"
+[ -f "$CYROS_KEYS_DIR/update.pem" ] && ok "signing key created on first build" || fail "signing key created on first build"
+expect_eq "public key in image" "$(cat "$CYROS_KEYS_DIR/update.pub")" "$(cat "$TD/usr/share/cyros/update.pub" 2>/dev/null)"
+[ -d "$TD/data" ] && ok "data mount point" || fail "data mount point"
+unset CYROS_KEYS_DIR
 
 echo "== cyros-ui"
 UI="$ROOT/src/ui/cyros-ui"
@@ -491,7 +496,7 @@ if [ -x "$UI" ]; then
     new_system
     printf '# lib\nSuper Tux | supertuxkart\nDoom | gzdoom\n' > "$CYROS_ETC/library.conf"
     printf 'Doom\t3700\t3\t2026-11-29\n' > "$CYROS_LIB/playtime"
-    echo 0.9.9 > "$CYROS_ETC/version"
+    mkdir -p "$S/share"; echo 0.9.9 > "$S/share/version"
     echo "57 Discharging" > "$CYROS_RUN/battery"
     P="$WORK/ui.ppm"
     "$UI" --render "$P" --size 640x480 >/dev/null
@@ -527,22 +532,23 @@ echo "== cyros-update"
 new_system
 R="$WORK/root"
 mkdir -p "$R/etc/cyros" "$R/usr/bin"
-echo 0.1.0 > "$R/etc/cyros/version"
+mkdir -p "$R/usr/share/cyros"; echo 0.1.0 > "$R/usr/share/cyros/version"
 echo "OLD" > "$R/usr/bin/cyros-status"
 echo "HEAVY_CPU=55" > "$R/etc/cyros/cyros.conf"
 echo "My Game | mygame" > "$R/etc/cyros/library.conf"
 printf '#!/bin/sh\necho "$1" >> "%s"\n' "$WORK/init.log" > "$WORK/init"
 chmod +x "$WORK/init"
 export CYROS_ROOT="$R" CYROS_INIT="$WORK/init"
-BOUT=$(CYROS_UI_BIN=/nonexistent sh "$ROOT/scripts/make-bundle.sh" "$WORK/out")
+export CYROS_UI_DIR=/nonexistent CYROS_SIGNING_KEY=/nonexistent
+BOUT=$(sh "$ROOT/scripts/make-bundle.sh" "$WORK/out")
 BUNDLE=$(echo "$BOUT" | head -1)
 BHASH=$(echo "$BOUT" | sed -n 's/^sha256: //p')
-NEWV=$(cat "$OVERLAY/etc/cyros/version")
+NEWV=$(cat "$OVERLAY/usr/share/cyros/version")
 [ -f "$BUNDLE" ] && ok "bundle built" || fail "bundle built"
 expect_eq "bundle has no user config" "" "$(tar xf "$BUNDLE" -O payload.tar.gz | gunzip -c | tar tf - | grep -E 'cyros.conf|library.conf|default_profile' )"
 expect_match "status before" "Version   : 0.1.0" "$(cyros-update status)"
 expect_match "install" "CyrOS $NEWV installed" "$(cyros-update install "$BUNDLE" --sha256 "$BHASH")"
-expect_eq "version updated" "$NEWV" "$(cat "$R/etc/cyros/version")"
+expect_eq "version updated" "$NEWV" "$(cat "$R/usr/share/cyros/version")"
 expect_eq "files replaced" "$(cat "$OVERLAY/usr/bin/cyros-status")" "$(cat "$R/usr/bin/cyros-status")"
 [ -x "$R/usr/bin/cyros-learn" ] && ok "new files added, modes kept" || fail "new files added, modes kept"
 expect_eq "user config kept" "HEAVY_CPU=55" "$(cat "$R/etc/cyros/cyros.conf")"
@@ -551,18 +557,171 @@ expect_eq "services stopped and started" "stop start" "$(tr '\n' ' ' < "$WORK/in
 expect_match "status after" "Rollback  : available (to 0.1.0)" "$(cyros-update status)"
 expect_match "same version skipped" "already installed" "$(cyros-update install "$BUNDLE")"
 expect_match "rollback" "CyrOS 0.1.0 restored" "$(cyros-update rollback)"
-expect_eq "version restored" 0.1.0 "$(cat "$R/etc/cyros/version")"
+expect_eq "version restored" 0.1.0 "$(cat "$R/usr/share/cyros/version")"
 expect_eq "old file restored" OLD "$(cat "$R/usr/bin/cyros-status")"
 [ ! -e "$R/usr/bin/cyros-learn" ] && ok "added files removed" || fail "added files removed"
 cyros-update rollback >/dev/null 2>&1 && fail "second rollback refused" || ok "second rollback refused"
 OUT=$(cyros-update install "$BUNDLE" --sha256 0000 2>&1)
 expect_match "wrong hash refused" "checksum mismatch" "$OUT"
-expect_eq "nothing changed on refusal" 0.1.0 "$(cat "$R/etc/cyros/version")"
+expect_eq "nothing changed on refusal" 0.1.0 "$(cat "$R/usr/share/cyros/version")"
 mkdir -p "$WORK/bad" && (cd "$WORK/bad" && tar xf "$BUNDLE" && echo junk >> payload.tar.gz && tar cf ../bad.tar manifest payload.tar.gz payload.sha256)
 expect_match "corrupt payload refused" "corrupt" "$(cyros-update install "$WORK/bad.tar" 2>&1)"
 echo "not a tar" > "$WORK/junk.tar"
 expect_match "junk refused" "not a CyrOS update bundle" "$(cyros-update install "$WORK/junk.tar" 2>&1)"
+
+echo "== signed updates"
+KD="$WORK/sigkeys"; OD="$WORK/otherkeys"
+sh "$ROOT/scripts/make-keys.sh" "$KD" >/dev/null
+sh "$ROOT/scripts/make-keys.sh" "$OD" >/dev/null
+cp "$KD/update.pub" "$R/usr/share/cyros/update.pub"
+SB=$(CYROS_SIGNING_KEY="$KD/update.pem" sh "$ROOT/scripts/make-bundle.sh" "$WORK/signed" | head -1)
+OB=$(CYROS_SIGNING_KEY="$OD/update.pem" sh "$ROOT/scripts/make-bundle.sh" "$WORK/other" | head -1)
+expect_match "status shows signing" "bundles must be signed" "$(cyros-update status)"
+expect_match "unsigned refused" "not signed" "$(cyros-update install "$BUNDLE" 2>&1)"
+expect_match "wrong key refused" "bad signature" "$(cyros-update install "$OB" 2>&1)"
+expect_eq "nothing installed after refusals" 0.1.0 "$(cat "$R/usr/share/cyros/version")"
+mkdir -p "$WORK/tamper" && (cd "$WORK/tamper" && tar xf "$SB" && echo "FILES=1" >> manifest && tar cf ../tamper.tar manifest payload.tar.gz payload.sha256 checksums checksums.sig)
+expect_match "tampered manifest refused" "corrupt" "$(cyros-update install "$WORK/tamper.tar" 2>&1)"
+mkdir -p "$WORK/extra" && (cd "$WORK/extra" && tar xf "$SB" && echo evil > evil.sh && tar cf ../extra.tar manifest payload.tar.gz payload.sha256 checksums checksums.sig evil.sh)
+expect_match "unchecked extra file refused" "unchecked file: evil.sh" "$(cyros-update install "$WORK/extra.tar" 2>&1)"
+mkdir -p "$WORK/old" && (cd "$WORK/old" && tar xf "$BUNDLE" && tar cf ../old.tar manifest payload.tar.gz payload.sha256)
+expect_match "0.4-style unsigned refused" "not signed" "$(cyros-update install "$WORK/old.tar" 2>&1)"
+expect_match "signed bundle installs" "CyrOS $NEWV installed" "$(cyros-update install "$SB")"
+cyros-update rollback >/dev/null
+expect_match "--allow-unsigned" "CyrOS $NEWV installed" "$(cyros-update install "$BUNDLE" --allow-unsigned)"
+cyros-update rollback >/dev/null
+rm -f "$R/usr/share/cyros/update.pub"
 unset CYROS_ROOT CYROS_INIT
+
+echo "== A/B system updates"
+new_system
+mkdir -p "$S/dev" "$CYROS_PROC/self" "$CYROS_SYS/dev/block"
+echo "BOOT_IMAGE=/boot/bzImage root=PARTUUID=c7120000-02 rootwait cyros.slot=A" > "$CYROS_PROC/cmdline"
+echo "22 1 253:2 / / rw,noatime - ext4 /dev/vda2 rw" > "$CYROS_PROC/self/mountinfo"
+for n in 1 2 3 4; do
+    mkdir -p "$CYROS_SYS/block/vda/vda$n"
+    echo $n > "$CYROS_SYS/block/vda/vda$n/partition"
+    echo 1024 > "$CYROS_SYS/block/vda/vda$n/size"   # 512 KiB partitions
+done
+ln -s ../../block/vda/vda2 "$CYROS_SYS/dev/block/253:2"
+: > "$S/dev/vda3"
+export CYROS_DEV="$S/dev" CYROS_BOOTENV="$S/grubenv"
+printf '# GRUB Environment Block\nslot=A\n' > "$CYROS_BOOTENV"
+head -c $((1024 - $(wc -c < "$CYROS_BOOTENV"))) /dev/zero | tr '\0' '#' >> "$CYROS_BOOTENV"
+expect_eq "booted slot" A "$(lib cyros_booted_slot)"
+expect_eq "root disk" vda "$(lib cyros_disk)"
+expect_eq "slot B device" "$S/dev/vda3" "$(lib cyros_part_dev 3)"
+expect_eq "partition size" 524288 "$(lib cyros_part_size 3)"
+lib cyros_env_set try_slot=B try_left=3 >/dev/null
+expect_eq "env set" B "$(lib cyros_env_get try_slot)"
+expect_eq "env keeps other keys" A "$(lib cyros_env_get slot)"
+expect_eq "env block is 1024 bytes" 1024 "$(wc -c < "$CYROS_BOOTENV")"
+expect_eq "env header" "# GRUB Environment Block" "$(head -1 "$CYROS_BOOTENV")"
+lib cyros_env_set try_slot= try_left= >/dev/null
+expect_eq "empty value removes key" "" "$(grep '^try_' "$CYROS_BOOTENV")"
+expect_eq "env still 1024 bytes" 1024 "$(wc -c < "$CYROS_BOOTENV")"
+
+R="$WORK/abroot"
+mkdir -p "$R/usr/share/cyros"; echo 0.4.0 > "$R/usr/share/cyros/version"
+cp "$KD/update.pub" "$R/usr/share/cyros/update.pub"
+export CYROS_ROOT="$R" CYROS_INIT="$WORK/init"
+head -c 262144 /dev/urandom > "$WORK/rootfs.img"
+SYSB=$(CYROS_IMAGE="$WORK/rootfs.img" CYROS_SIGNING_KEY="$KD/update.pem" sh "$ROOT/scripts/make-bundle.sh" --system "$WORK/sys" | head -1)
+expect_match "system bundle name" "cyros-system-$NEWV.tar" "$SYSB"
+expect_match "manifest type" "TYPE=system" "$(tar xf "$SYSB" -O manifest)"
+OUT=$(cyros-update install "$SYSB")
+expect_match "system install" "CyrOS $NEWV is in slot B" "$OUT"
+expect_eq "image written to slot B" "$(sha256sum < "$WORK/rootfs.img")" "$(head -c 262144 "$S/dev/vda3" | sha256sum)"
+expect_eq "trial slot set" B "$(lib cyros_env_get try_slot)"
+expect_eq "trial attempts" 3 "$(lib cyros_env_get try_left)"
+expect_eq "default slot unchanged" A "$(lib cyros_env_get slot)"
+expect_match "status shows trial" "slot B on trial, 3 boot attempts left" "$(cyros-update status)"
+head -c 1048576 /dev/urandom > "$WORK/big.img"
+BIGB=$(CYROS_IMAGE="$WORK/big.img" CYROS_SIGNING_KEY="$KD/update.pem" sh "$ROOT/scripts/make-bundle.sh" --system "$WORK/big" | head -1)
+expect_match "too-large image refused" "larger than slot B" "$(cyros-update install "$BIGB" --force 2>&1)"
+UNSB=$(CYROS_IMAGE="$WORK/rootfs.img" CYROS_SIGNING_KEY=/nonexistent sh "$ROOT/scripts/make-bundle.sh" --system "$WORK/uns" | head -1)
+expect_match "unsigned system bundle refused" "not signed" "$(cyros-update install "$UNSB" --force 2>&1)"
+
+# The trial boot of B succeeds: mark-good makes B the default.
+sed -i 's/cyros.slot=A/cyros.slot=B/' "$CYROS_PROC/cmdline"
+lib cyros_env_set try_left=2 >/dev/null   # GRUB counted one attempt
+cyros-update mark-good >/dev/null
+expect_eq "B confirmed as default" B "$(lib cyros_env_get slot)"
+expect_eq "trial cleared" "" "$(lib cyros_env_get try_slot)"
+expect_match "confirmation logged" "slot B booted fine" "$(cat "$CYROS_LOG/cyros.log")"
+
+# A failed trial: GRUB fell back to B and recorded the failure.
+lib cyros_env_set boot_failed=A >/dev/null
+cyros-update mark-good >/dev/null
+expect_eq "failure flag cleared" "" "$(lib cyros_env_get boot_failed)"
+expect_match "failure recorded" "slot A failed to boot 3 times" "$(cyros-update status)"
+expect_eq "still on B" B "$(lib cyros_env_get slot)"
+
+expect_match "switch-slot" "Slot A boots next" "$(cyros-update switch-slot)"
+expect_eq "switch is a trial" "A 3 B" "$(lib cyros_env_get try_slot) $(lib cyros_env_get try_left) $(lib cyros_env_get slot)"
+# GRUB could not load slot A's kernel and booted the fallback entry (B).
+lib cyros_env_set try_left=2 >/dev/null
+cyros-update mark-good >/dev/null
+expect_match "fallback boot records failed trial" "slot A could not be started" "$(cyros-update status)"
+expect_eq "trial cleared after fallback" " B" "$(lib cyros_env_get try_slot) $(lib cyros_env_get slot)"
+CYROS_MARK_GOOD_DELAY=0 cyros-update mark-good --wait >/dev/null && fail "--wait needs running services" || ok "--wait needs running services"
+echo "BOOT_IMAGE=/boot/bzImage root=/dev/vda" > "$CYROS_PROC/cmdline"
+expect_match "system bundle needs A/B" "does not use the A/B disk layout" "$(cyros-update install "$SYSB" --force 2>&1)"
+unset CYROS_ROOT CYROS_INIT CYROS_DEV CYROS_BOOTENV
+if command -v grub-script-check >/dev/null 2>&1; then
+    grub-script-check "$ROOT/board/cyros/grub.cfg" && ok "grub.cfg syntax" || fail "grub.cfg syntax"
+fi
+
+echo "== data partition"
+new_system
+DR="$WORK/dataroot"; DD="$WORK/datapart"
+mkdir -p "$DR/etc/cyros" "$DR/var/lib/cyros" "$DR/root" "$DD"
+echo "HEAVY_CPU=70" > "$DR/etc/cyros/cyros.conf"
+echo balanced > "$DR/etc/cyros/default_profile"
+echo "rootfs default" > "$DR/root/.profile"
+printf 'ctrl_interface=/var/run/wpa_supplicant\n' > "$DR/etc/wpa_supplicant.conf"
+printf '#!/bin/sh\necho "mount $*" >> "%s"\n' "$WORK/mount.log" > "$WORK/stubmount"
+chmod +x "$WORK/stubmount"
+export CYROS_ROOT="$DR" CYROS_DATA="$DD" CYROS_DATA_DEV=/dev/vda4 CYROS_MOUNT="$WORK/stubmount"
+expect_match "first boot initialises" "Data partition initialised" "$(cyros-data setup)"
+expect_eq "settings copied" "HEAVY_CPU=70" "$(cat "$DD/etc/cyros/cyros.conf")"
+expect_eq "home copied" "rootfs default" "$(cat "$DD/root/.profile")"
+expect_match "data partition mounted" "mount -t ext4 -o noatime /dev/vda4 $DD" "$(cat "$WORK/mount.log")"
+expect_match "settings bound" "mount -o bind $DD/etc/cyros $DR/etc/cyros" "$(cat "$WORK/mount.log")"
+expect_match "state bound" "mount -o bind $DD/var/lib/cyros $DR/var/lib/cyros" "$(cat "$WORK/mount.log")"
+expect_match "wifi bound" "mount -o bind $DD/etc/wpa_supplicant.conf $DR/etc/wpa_supplicant.conf" "$(cat "$WORK/mount.log")"
+echo "HEAVY_CPU=55" > "$DD/etc/cyros/cyros.conf"      # the user changed it
+echo "new in update" > "$DR/etc/cyros/newfile.conf"    # an update shipped a new file
+: > "$WORK/mount.log"
+expect_eq "second boot is quiet" "" "$(cyros-data setup)"
+expect_eq "user change kept" "HEAVY_CPU=55" "$(cat "$DD/etc/cyros/cyros.conf")"
+expect_eq "new system file copied" "new in update" "$(cat "$DD/etc/cyros/newfile.conf")"
+unset CYROS_DATA_DEV
+echo "root=/dev/vda" > "$CYROS_PROC/cmdline"
+expect_match "no A/B, no data partition" "stays on the system partition" "$(cyros-data setup)"
+unset CYROS_ROOT CYROS_DATA CYROS_MOUNT
+
+echo "== cyros-keyd"
+KEYD="$ROOT/src/ui/cyros-keyd"
+if [ -x "$KEYD" ]; then
+    new_system
+    expect_eq "short press suspends" "run: cyros-power suspend" "$("$KEYD" --dry-run --events "power:1@0,power:0@0.3")"
+    expect_eq "long press powers off once" "run: cyros-power poweroff" "$("$KEYD" --dry-run --events "power:1@0,tick@4,power:0@5")"
+    expect_eq "wake-up press ignored" "run: cyros-power suspend
+run: cyros-power suspend" "$("$KEYD" --dry-run --events "power:1@0,power:0@0.2,power:1@0.6,power:0@0.7,power:1@3,power:0@3.2")"
+    expect_eq "volume repeats" "run: cyros-volume up
+run: cyros-volume up
+run: cyros-volume down" "$("$KEYD" --dry-run --events "volumeup:1@0,volumeup:2@0.3,volumeup:0@0.4,volumedown:1@1,volumedown:0@1.1")"
+    expect_eq "mute toggles" "run: cyros-volume toggle" "$("$KEYD" --dry-run --events "mute:1@0,mute:0@0.1")"
+    expect_eq "brightness keys" "run: cyros-brightness up" "$("$KEYD" --dry-run --events "brightnessup:1@0,brightnessup:0@0.1")"
+    echo "POWER_BUTTON=ignore" > "$CYROS_ETC/cyros.conf"
+    expect_eq "power button ignored" "" "$("$KEYD" --dry-run --events "power:1@0,power:0@0.3")"
+    printf 'POWER_BUTTON=poweroff\nPOWER_LONG_PRESS=0\n' > "$CYROS_ETC/cyros.conf"
+    expect_eq "power button powers off" "run: cyros-power poweroff" "$("$KEYD" --dry-run --events "power:1@0,tick@5,power:0@6")"
+    "$KEYD" --dry-run --events "turbo:1@0" >/dev/null 2>&1 && fail "unknown key rejected" || ok "unknown key rejected"
+else
+    fail "cyros-keyd built" "run make -C src/ui first"
+fi
 
 echo
 echo "$PASS passed, $FAIL failed"

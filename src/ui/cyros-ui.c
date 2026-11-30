@@ -61,7 +61,7 @@
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
-static const char *etc_dir, *run_dir, *lib_dir, *sys_dir, *proc_dir;
+static const char *etc_dir, *run_dir, *lib_dir, *sys_dir, *proc_dir, *share_dir;
 static int dry_run;
 static volatile sig_atomic_t quit_requested;
 
@@ -670,14 +670,14 @@ static void load_status(void)
 {
     static const char *const services[] = {
         "cyros-telemetryd", "cyros-decisiond", "cyros-autoprofiled",
-        "cyros-watchdogd"};
+        "cyros-keyd", "cyros-watchdogd"};
     char path[512], line[256];
     unsigned i;
     FILE *f;
 
     read_state(etc_dir, "default_profile", st.profile, sizeof(st.profile), "balanced");
     read_state(etc_dir, "mode", st.mode, sizeof(st.mode), "auto");
-    read_state(etc_dir, "version", st.version, sizeof(st.version), "?");
+    read_state(share_dir, "version", st.version, sizeof(st.version), "?");
     read_state(run_dir, "recommendation", st.rec, sizeof(st.rec), "-");
     read_state(run_dir, "reason", st.reason, sizeof(st.reason), "-");
     read_state(run_dir, "class", st.cls, sizeof(st.cls), "unknown -");
@@ -1268,6 +1268,7 @@ int main(int argc, char **argv)
     lib_dir = env_or("CYROS_LIB", "/var/lib/cyros");
     sys_dir = env_or("CYROS_SYS", "/sys");
     proc_dir = env_or("CYROS_PROC", "/proc");
+    share_dir = env_or("CYROS_SHARE", "/usr/share/cyros");
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--render") && i + 1 < argc)

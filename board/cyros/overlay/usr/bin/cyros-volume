@@ -3,7 +3,7 @@
 # cyros-volume              show the master volume
 # cyros-volume <0-100>      set it, in percent
 # cyros-volume up|down      change it by 5 points
-# cyros-volume mute|unmute
+# cyros-volume mute|unmute|toggle
 #
 # Uses ALSA's amixer on the first sound card's Master (or PCM) control.
 
@@ -29,7 +29,8 @@ case "$1" in
     down) amixer -q sset "$CONTROL" 5%- ;;
     mute) amixer -q sset "$CONTROL" mute ;;
     unmute) amixer -q sset "$CONTROL" unmute ;;
-    *[!0-9]*) echo "Usage: cyros-volume [0-100|up|down|mute|unmute]"; exit 1 ;;
+    toggle) amixer -q sset "$CONTROL" toggle ;;
+    *[!0-9]*) echo "Usage: cyros-volume [0-100|up|down|mute|unmute|toggle]"; exit 1 ;;
     *) amixer -q sset "$CONTROL" "$1%" unmute ;;
 esac
 

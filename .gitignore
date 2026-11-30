@@ -2,3 +2,5 @@
 *~
 src/ui/cyros-ui
 output/
+keys/
+src/ui/cyros-keyd

@@ -1,0 +1,91 @@
+#!/bin/sh
+#
+# cyros-data setup    mount the data partition and move user state onto it
+# cyros-data status   show what lives on the data partition
+#
+# On the A/B disk image, partition 4 is a data partition mounted at
+# /data. Everything you change lives there, so it survives a full-system
+# update that replaces the whole system partition:
+#
+#   /etc/cyros               settings, game library, per-game profiles,
+#                            current profile and mode
+#   /var/lib/cyros           learned profiles, play time, benchmarks,
+#                            update state
+#   /etc/wpa_supplicant.conf saved Wi-Fi networks
+#   /root                    home directory (game saves)
+#   /data/games              a place for game files
+#
+# Each directory is bind-mounted from /data. Files the system partition
+# ships that are not on /data yet (first boot, or new in an update) are
+# copied over first, so they always have a value. Without a data
+# partition (the plain rootfs image) nothing changes.
+
+. "${CYROS_LIBDIR:-/usr/lib/cyros}/common.sh"
+
+DATA="${CYROS_DATA:-/data}"
+ROOT="${CYROS_ROOT:-}"
+MOUNT="${CYROS_MOUNT:-mount}"
+
+bind() {
+    $MOUNT -o bind "$1" "$2"
+}
+
+setup() {
+    if [ -z "${CYROS_DATA_DEV:-}" ] && [ "$(cyros_booted_slot)" = none ]; then
+        echo "No A/B disk layout; user state stays on the system partition"
+        return 0
+    fi
+    DEV=${CYROS_DATA_DEV:-$(cyros_part_dev 4)} || { echo "No data partition found"; return 1; }
+    mkdir -p "$DATA"
+    if ! mountpoint -q "$DATA" 2>/dev/null; then
+        $MOUNT -t ext4 -o noatime "$DEV" "$DATA" || { echo "Cannot mount $DEV on $DATA"; return 1; }
+    fi
+
+    mkdir -p "$DATA/etc/cyros" "$DATA/var/lib/cyros" "$DATA/games"
+    FIRST=0
+    [ -f "$DATA/.cyros-data" ] || FIRST=1
+
+    # Copy what is missing, then put the /data copy on top.
+    persist_dir() {   # system-dir data-dir
+        mkdir -p "$1" "$2"
+        mountpoint -q "$1" 2>/dev/null && return 0
+        (cd "$1" && find . -type f) | while read -r F; do
+            [ -e "$2/$F" ] && continue
+            mkdir -p "$2/$(dirname "$F")"
+            cp -p "$1/$F" "$2/$F"
+        done
+        bind "$2" "$1"
+    }
+    persist_dir "$ROOT/etc/cyros" "$DATA/etc/cyros"
+    persist_dir "$ROOT/var/lib/cyros" "$DATA/var/lib/cyros"
+    persist_dir "$ROOT/root" "$DATA/root"
+    chmod 700 "$DATA/root"
+
+    if [ -f "$ROOT/etc/wpa_supplicant.conf" ]; then
+        [ -f "$DATA/etc/wpa_supplicant.conf" ] || cp -p "$ROOT/etc/wpa_supplicant.conf" "$DATA/etc/wpa_supplicant.conf"
+        bind "$DATA/etc/wpa_supplicant.conf" "$ROOT/etc/wpa_supplicant.conf"
+    fi
+
+    if [ "$FIRST" -eq 1 ]; then
+        echo "created $(cyros_timestamp)" > "$DATA/.cyros-data"
+        echo "Data partition initialised"
+    fi
+    return 0
+}
+
+status() {
+    echo "===== CyrOS Data ====="
+    if ! mountpoint -q "$DATA" 2>/dev/null; then
+        echo "No data partition mounted; user state is on the system partition"
+        return 0
+    fi
+    df -h "$DATA" | awk 'NR == 2 { print "Data     : " $3 " used of " $2 " (" $5 ")" }'
+    echo "Created  : $(sed 's/^created //' "$DATA/.cyros-data" 2>/dev/null)"
+    echo "Games    : $DATA/games"
+}
+
+case "$1" in
+    setup) setup ;;
+    status|"") status ;;
+    *) sed -n '3,4s/^# //p' "$0"; exit 1 ;;
+esac

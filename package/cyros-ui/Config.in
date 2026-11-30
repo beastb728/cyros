@@ -3,4 +3,5 @@ config BR2_PACKAGE_CYROS_UI
 	help
 	  Graphical, controller-driven CyrOS launcher for the Linux
 	  framebuffer: game library, quick settings, system status
-	  and power menu.
+	  and power menu. Also installs cyros-keyd, the daemon for
+	  the power, volume and brightness keys.
